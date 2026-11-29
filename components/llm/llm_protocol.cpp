@@ -222,7 +222,7 @@ std::string build_endpoint_url(std::string_view base_url, std::string_view endpo
         return {};
     }
 
-    std::string_view path = endpoint_path.empty() ? default_endpoint_path : endpoint_path;
+    std::string_view path = endpoint_path.empty() ? DEFAULT_ENDPOINT_PATH : endpoint_path;
     while (!path.empty() && path.front() == '/') {
         path.remove_prefix(1);
     }
@@ -403,7 +403,7 @@ esp_err_t parse_chat_response(std::string_view body, Response &out_response)
 }
 
 SseParser::SseParser(size_t max_line_size, StreamCallback callback)
-    : max_line_size_(max_line_size > 0 ? max_line_size : default_max_sse_line_size),
+    : max_line_size_(max_line_size > 0 ? max_line_size : DEFAULT_MAX_SSE_LINE_SIZE),
       callback_(std::move(callback))
 {
     line_buf_.reserve(256);

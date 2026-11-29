@@ -53,7 +53,7 @@ private:
     void process_line(std::string_view line);
 
     std::string line_buf_;
-    size_t max_line_size_ = default_max_sse_line_size;
+    size_t max_line_size_ = DEFAULT_MAX_SSE_LINE_SIZE;
     StreamCallback callback_;
 
     int http_status_ = 0;

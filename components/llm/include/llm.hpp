@@ -16,20 +16,20 @@
 
 namespace LLM {
 
-inline constexpr std::string_view default_endpoint_path = "/chat/completions";
-inline constexpr int default_timeout_ms = 30000;
-inline constexpr int default_rx_buffer_size = 2048;
-inline constexpr int default_tx_buffer_size = 2048;
-inline constexpr size_t default_max_sse_line_size = 32 * 1024;
-inline constexpr size_t default_max_response_size = 128 * 1024;
+inline constexpr std::string_view DEFAULT_ENDPOINT_PATH = "/chat/completions";
+inline constexpr int DEFAULT_TIMEOUT_MS = 30000;
+inline constexpr int DEFAULT_RX_BUFFER_SIZE = 2048;
+inline constexpr int DEFAULT_TX_BUFFER_SIZE = 2048;
+inline constexpr size_t DEFAULT_MAX_SSE_LINE_SIZE = 32 * 1024;
+inline constexpr size_t DEFAULT_MAX_RESPONSE_SIZE = 128 * 1024;
 
 /** @brief Standard OpenAI-compatible chat message roles. */
 namespace Role {
-inline constexpr std::string_view system = "system";
-inline constexpr std::string_view user = "user";
-inline constexpr std::string_view assistant = "assistant";
-inline constexpr std::string_view tool = "tool";
-inline constexpr std::string_view developer = "developer";
+inline constexpr std::string_view SYSTEM = "system";
+inline constexpr std::string_view USER = "user";
+inline constexpr std::string_view ASSISTANT = "assistant";
+inline constexpr std::string_view TOOL = "tool";
+inline constexpr std::string_view DEVELOPER = "developer";
 } // namespace Role
 
 /** @brief Chat message entry. */
@@ -39,19 +39,19 @@ struct Message {
 
     [[nodiscard]] static Message system(std::string_view text)
     {
-        return {std::string(Role::system), std::string(text)};
+        return {std::string(Role::SYSTEM), std::string(text)};
     }
     [[nodiscard]] static Message user(std::string_view text)
     {
-        return {std::string(Role::user), std::string(text)};
+        return {std::string(Role::USER), std::string(text)};
     }
     [[nodiscard]] static Message assistant(std::string_view text)
     {
-        return {std::string(Role::assistant), std::string(text)};
+        return {std::string(Role::ASSISTANT), std::string(text)};
     }
     [[nodiscard]] static Message tool(std::string_view text)
     {
-        return {std::string(Role::tool), std::string(text)};
+        return {std::string(Role::TOOL), std::string(text)};
     }
 };
 
@@ -117,13 +117,13 @@ struct Config {
     std::string base_url;                      /**< e.g. "https://api.openai.com/v1" */
     std::string api_key;                       /**< Bearer API key (empty disables Authorization header) */
     std::string model;                         /**< Default model name */
-    std::string endpoint_path{default_endpoint_path};
+    std::string endpoint_path{DEFAULT_ENDPOINT_PATH};
 
-    int timeout_ms = default_timeout_ms;
-    int rx_buffer_size = default_rx_buffer_size;
-    int tx_buffer_size = default_tx_buffer_size;
-    size_t max_sse_line_size = default_max_sse_line_size;
-    size_t max_response_size = default_max_response_size;
+    int timeout_ms = DEFAULT_TIMEOUT_MS;
+    int rx_buffer_size = DEFAULT_RX_BUFFER_SIZE;
+    int tx_buffer_size = DEFAULT_TX_BUFFER_SIZE;
+    size_t max_sse_line_size = DEFAULT_MAX_SSE_LINE_SIZE;
+    size_t max_response_size = DEFAULT_MAX_RESPONSE_SIZE;
 
     std::string cert_pem;                      /**< Custom root CA PEM; empty uses ESP CRT bundle for HTTPS */
     bool skip_cert_common_name_check = false;

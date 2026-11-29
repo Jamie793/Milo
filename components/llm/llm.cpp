@@ -17,8 +17,8 @@ namespace LLM {
 
 namespace {
 
-constexpr const char *tag = "llm";
-constexpr size_t err_body_max_size = 4096;
+constexpr const char *TAG = "llm";
+constexpr size_t ERR_BODY_MAX_SIZE = 4096;
 
 struct HttpClientDeleter {
     void operator()(esp_http_client_handle_t h) const noexcept
@@ -32,13 +32,13 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
 
 [[nodiscard]] bool is_https_url(std::string_view url) noexcept
 {
-    constexpr std::string_view https_prefix = "https://";
-    if (url.size() < https_prefix.size()) {
+    constexpr std::string_view HTTPS_PREFIX = "https://";
+    if (url.size() < HTTPS_PREFIX.size()) {
         return false;
     }
     return std::ranges::equal(
-        url.substr(0, https_prefix.size()),
-        https_prefix,
+        url.substr(0, HTTPS_PREFIX.size()),
+        HTTPS_PREFIX,
         [](char a, char b) {
             return std::tolower(static_cast<unsigned char>(a)) == b;
         });
@@ -52,7 +52,7 @@ struct HttpContext {
     std::optional<Detail::SseParser> sse;
 
     std::string body_buf;
-    size_t body_max = err_body_max_size;
+    size_t body_max = ERR_BODY_MAX_SIZE;
     bool body_truncated = false;
 };
 
@@ -123,9 +123,9 @@ esp_err_t http_event_handler(esp_http_client_event_t *evt)
     esp_http_client_config_t http_cfg{};
     http_cfg.url = url.c_str();
     http_cfg.method = HTTP_METHOD_POST;
-    http_cfg.timeout_ms = (cfg.timeout_ms > 0) ? cfg.timeout_ms : default_timeout_ms;
-    http_cfg.buffer_size = (cfg.rx_buffer_size > 0) ? cfg.rx_buffer_size : default_rx_buffer_size;
-    http_cfg.buffer_size_tx = (cfg.tx_buffer_size > 0) ? cfg.tx_buffer_size : default_tx_buffer_size;
+    http_cfg.timeout_ms = (cfg.timeout_ms > 0) ? cfg.timeout_ms : DEFAULT_TIMEOUT_MS;
+    http_cfg.buffer_size = (cfg.rx_buffer_size > 0) ? cfg.rx_buffer_size : DEFAULT_RX_BUFFER_SIZE;
+    http_cfg.buffer_size_tx = (cfg.tx_buffer_size > 0) ? cfg.tx_buffer_size : DEFAULT_TX_BUFFER_SIZE;
     http_cfg.event_handler = http_event_handler;
     http_cfg.user_data = &ctx;
     http_cfg.skip_cert_common_name_check = cfg.skip_cert_common_name_check;
@@ -137,14 +137,14 @@ esp_err_t http_event_handler(esp_http_client_event_t *evt)
 #ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
             http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
 #else
-            ESP_LOGW(tag, "HTTPS requested without cert_pem and CONFIG_MBEDTLS_CERTIFICATE_BUNDLE disabled");
+            ESP_LOGW(TAG, "HTTPS requested without cert_pem and CONFIG_MBEDTLS_CERTIFICATE_BUNDLE disabled");
 #endif
         }
     }
 
     HttpClientPtr http{esp_http_client_init(&http_cfg)};
     if (!http) {
-        ESP_LOGE(tag, "Failed to initialize esp_http_client");
+        ESP_LOGE(TAG, "Failed to initialize esp_http_client");
         return ESP_ERR_NO_MEM;
     }
 
@@ -238,7 +238,7 @@ esp_err_t Client::chat_stream(std::span<const Message> messages,
 
     HttpContext ctx;
     ctx.is_stream = true;
-    ctx.body_max = err_body_max_size;
+    ctx.body_max = ERR_BODY_MAX_SIZE;
     ctx.sse.emplace(config_.max_sse_line_size, callback);
 
     HttpClientPtr http;
@@ -254,7 +254,7 @@ esp_err_t Client::chat_stream(std::span<const Message> messages,
     }
 
     if (ctx.sse->aborted()) {
-        ESP_LOGD(tag, "Stream aborted by callback");
+        ESP_LOGD(TAG, "Stream aborted by callback");
         return ESP_OK;
     }
 
@@ -264,7 +264,7 @@ esp_err_t Client::chat_stream(std::span<const Message> messages,
 
     if (perform_err != ESP_OK) {
         const char *err_name = esp_err_to_name(perform_err);
-        ESP_LOGE(tag, "HTTP stream request failed: %s (status=%d)", err_name, ctx.http_status);
+        ESP_LOGE(TAG, "HTTP stream request failed: %s (status=%d)", err_name, ctx.http_status);
         callback(StreamEvent{
             .type = StreamEventType::Error,
             .delta = err_name,
@@ -278,7 +278,7 @@ esp_err_t Client::chat_stream(std::span<const Message> messages,
 
     if (ctx.http_status < 200 || ctx.http_status >= 300) {
         const std::string err_msg = Detail::extract_error_message(ctx.body_buf);
-        ESP_LOGE(tag, "LLM API HTTP %d: %s", ctx.http_status, err_msg.c_str());
+        ESP_LOGE(TAG, "LLM API HTTP %d: %s", ctx.http_status, err_msg.c_str());
         callback(StreamEvent{
             .type = StreamEventType::Error,
             .delta = err_msg,
@@ -340,7 +340,7 @@ esp_err_t Client::chat(std::span<const Message> messages,
 
     HttpContext ctx;
     ctx.is_stream = false;
-    ctx.body_max = (config_.max_response_size > 0) ? config_.max_response_size : default_max_response_size;
+    ctx.body_max = (config_.max_response_size > 0) ? config_.max_response_size : DEFAULT_MAX_RESPONSE_SIZE;
 
     HttpClientPtr http;
     if (const auto err = setup_http_client(config_, url, payload, false, ctx, http);
@@ -356,14 +356,14 @@ esp_err_t Client::chat(std::span<const Message> messages,
 
     if (perform_err != ESP_OK) {
         const char *err_name = esp_err_to_name(perform_err);
-        ESP_LOGE(tag, "HTTP chat request failed: %s (status=%d)", err_name, ctx.http_status);
+        ESP_LOGE(TAG, "HTTP chat request failed: %s (status=%d)", err_name, ctx.http_status);
         out_response.error_message = err_name;
         return perform_err;
     }
 
     if (ctx.http_status < 200 || ctx.http_status >= 300) {
         out_response.error_message = Detail::extract_error_message(ctx.body_buf);
-        ESP_LOGE(tag, "LLM API HTTP %d: %s", ctx.http_status, out_response.error_message.c_str());
+        ESP_LOGE(TAG, "LLM API HTTP %d: %s", ctx.http_status, out_response.error_message.c_str());
         return ESP_FAIL;
     }
 
