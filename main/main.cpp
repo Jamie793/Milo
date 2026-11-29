@@ -1,14 +1,18 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
@@ -21,9 +25,11 @@
 #include "nvs_flash.h"
 
 #include "llm.hpp"
+#include "max98357a.hpp"
 #include "secrets.hpp"
 #include "stt.hpp"
 #include "system_prompt.hpp"
+#include "tts.hpp"
 
 namespace {
 
@@ -34,10 +40,16 @@ constexpr int WIFI_MAX_RETRY = 5;
 constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
 constexpr EventBits_t WIFI_FAIL_BIT = BIT1;
 
-// I2S 数字麦克风（如 INMP441 / ICS-43434）管脚定义（ESP32-S3 安全可用 IO，避开 Strapping/USB/PSRAM）
+// I2S0 数字麦克风（如 INMP441 / ICS-43434）管脚定义（ESP32-S3 安全可用 IO，避开 Strapping/USB/PSRAM）
 constexpr gpio_num_t I2S_BCLK_GPIO = GPIO_NUM_4; // SCK / BCLK
 constexpr gpio_num_t I2S_WS_GPIO = GPIO_NUM_5;   // WS / LRCLK
 constexpr gpio_num_t I2S_DIN_GPIO = GPIO_NUM_6;  // SD / DOUT
+
+// I2S1 MAX98357A 数字功放管脚定义（与麦克风独立 I2S 控制器，支持同时收发）
+constexpr gpio_num_t I2S_SPK_BCLK_GPIO = GPIO_NUM_15; // BCLK
+constexpr gpio_num_t I2S_SPK_WS_GPIO = GPIO_NUM_16;   // LRC / LRCLK
+constexpr gpio_num_t I2S_SPK_DOUT_GPIO = GPIO_NUM_17; // DIN (ESP32 DOUT -> MAX98357A DIN)
+constexpr gpio_num_t I2S_SPK_SD_GPIO = GPIO_NUM_NC;   // 可选 SD 关断脚，未接则保持 GPIO_NUM_NC
 
 constexpr uint32_t STT_SAMPLE_RATE = 16000;
 constexpr uint32_t STT_RECORD_SECONDS = 3;
@@ -137,7 +149,7 @@ void wifi_event_handler([[maybe_unused]] void *arg,
     }
 }
 
-[[nodiscard]] esp_err_t wifi_connect_sta()
+[[maybe_unused]] [[nodiscard]] esp_err_t wifi_connect_sta()
 {
     s_wifi_event_group = xEventGroupCreate();
     if (!s_wifi_event_group) {
@@ -358,7 +370,7 @@ void wifi_event_handler([[maybe_unused]] void *arg,
     vTaskDelete(nullptr);
 }
 
-void stt_test_task([[maybe_unused]] void *arg)
+[[maybe_unused]] void stt_test_task([[maybe_unused]] void *arg)
 {
     std::vector<int16_t> pcm_samples;
     if (const auto err = record_i2s_pcm(pcm_samples); err != ESP_OK) {
@@ -417,6 +429,319 @@ void stt_test_task([[maybe_unused]] void *arg)
     vTaskDelete(nullptr);
 }
 
+[[maybe_unused]] void speaker_test_task([[maybe_unused]] void *arg)
+{
+    MAX98357A::Speaker speaker;
+    const MAX98357A::Config cfg{
+        .i2s_port = I2S_NUM_1,
+        .bclk_gpio = I2S_SPK_BCLK_GPIO,
+        .ws_gpio = I2S_SPK_WS_GPIO,
+        .dout_gpio = I2S_SPK_DOUT_GPIO,
+        .sd_gpio = I2S_SPK_SD_GPIO,
+        .sample_rate = STT_SAMPLE_RATE,
+        .slot_mode = I2S_SLOT_MODE_MONO,
+        .volume = 60,
+    };
+
+    if (const auto err = speaker.init(cfg); err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize MAX98357A: %s", esp_err_to_name(err));
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Playing MAX98357A startup chime...");
+    (void)speaker.play_tone(880, 180);
+    (void)speaker.play_silence(60);
+    (void)speaker.play_tone(1175, 240);
+    (void)speaker.play_silence(100);
+
+    // 录 3 秒麦克风音频并通过 MAX98357A 回放，验证全链路音频 I/O
+    std::vector<int16_t> pcm_samples;
+    if (record_i2s_pcm(pcm_samples) == ESP_OK && !pcm_samples.empty()) {
+        ESP_LOGI(TAG, "Playing back recorded PCM (%u samples)...",
+                 static_cast<unsigned>(pcm_samples.size()));
+        if (const auto err = speaker.write_pcm(pcm_samples); err != ESP_OK) {
+            ESP_LOGE(TAG, "Speaker playback failed: %s", esp_err_to_name(err));
+        }
+        (void)speaker.play_silence(100);
+    }
+
+    ESP_LOGI(TAG, "MAX98357A test completed.");
+    vTaskDelete(nullptr);
+}
+
+/**
+ * @brief Decoupled producer/consumer PCM16 stream player using a FreeRTOS StreamBuffer.
+ *
+ * Absorbs Wi-Fi / HTTPS / SSE chunk jitter via pre-buffering so I2S DMA never underruns.
+ */
+class PcmStreamPlayer {
+public:
+    PcmStreamPlayer() = default;
+    ~PcmStreamPlayer() { stop(true); }
+
+    PcmStreamPlayer(const PcmStreamPlayer &) = delete;
+    PcmStreamPlayer &operator=(const PcmStreamPlayer &) = delete;
+
+    [[nodiscard]] esp_err_t start(MAX98357A::Speaker &speaker,
+                                  size_t buffer_bytes = 32768,
+                                  size_t prebuffer_bytes = 16384)
+    {
+        stop(true);
+
+        speaker_ = &speaker;
+        prebuffer_bytes_ = std::min(prebuffer_bytes, buffer_bytes / 2U);
+        finished_.store(false, std::memory_order_release);
+        aborted_.store(false, std::memory_order_release);
+
+        stream_buf_ = xStreamBufferCreate(buffer_bytes, 1);
+        if (!stream_buf_) {
+            return ESP_ERR_NO_MEM;
+        }
+        done_sem_ = xSemaphoreCreateBinary();
+        if (!done_sem_) {
+            vStreamBufferDelete(stream_buf_);
+            stream_buf_ = nullptr;
+            return ESP_ERR_NO_MEM;
+        }
+
+        const BaseType_t ok =
+            xTaskCreate(&PcmStreamPlayer::playback_task_entry, "pcm_play", 4096, this, 6, &task_);
+        if (ok != pdPASS) {
+            vSemaphoreDelete(done_sem_);
+            done_sem_ = nullptr;
+            vStreamBufferDelete(stream_buf_);
+            stream_buf_ = nullptr;
+            return ESP_ERR_NO_MEM;
+        }
+        return ESP_OK;
+    }
+
+    [[nodiscard]] bool push(std::span<const uint8_t> data)
+    {
+        if (!stream_buf_ || aborted_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        size_t offset = 0;
+        while (offset < data.size()) {
+            if (aborted_.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const size_t sent = xStreamBufferSend(stream_buf_,
+                                                  data.data() + offset,
+                                                  data.size() - offset,
+                                                  pdMS_TO_TICKS(100));
+            offset += sent;
+        }
+        return true;
+    }
+
+    void finish_and_wait() { stop(false); }
+
+    void abort() { stop(true); }
+
+private:
+    static void playback_task_entry(void *arg)
+    {
+        static_cast<PcmStreamPlayer *>(arg)->playback_loop();
+    }
+
+    void playback_loop()
+    {
+        // 等待预缓冲达到阈值或生产端已结束，避免开播即欠载断续
+        while (!aborted_.load(std::memory_order_acquire) &&
+               !finished_.load(std::memory_order_acquire) &&
+               xStreamBufferBytesAvailable(stream_buf_) < prebuffer_bytes_) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+
+        std::array<uint8_t, 1024> raw_chunk{};
+        std::array<int16_t, 513> pcm_chunk{};
+        bool has_pending_byte = false;
+        uint8_t pending_byte = 0;
+
+        while (!aborted_.load(std::memory_order_acquire)) {
+            const size_t received = xStreamBufferReceive(
+                stream_buf_, raw_chunk.data(), raw_chunk.size(), pdMS_TO_TICKS(50));
+            if (received == 0) {
+                if (finished_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                continue;
+            }
+
+            size_t idx = 0;
+            size_t out_samples = 0;
+            if (has_pending_byte) {
+                pcm_chunk[out_samples++] = static_cast<int16_t>(
+                    static_cast<uint16_t>(pending_byte) |
+                    (static_cast<uint16_t>(raw_chunk[0]) << 8U));
+                has_pending_byte = false;
+                idx = 1;
+            }
+
+            while (idx + 1U < received) {
+                pcm_chunk[out_samples++] = static_cast<int16_t>(
+                    static_cast<uint16_t>(raw_chunk[idx]) |
+                    (static_cast<uint16_t>(raw_chunk[idx + 1U]) << 8U));
+                idx += 2U;
+            }
+            if (idx < received) {
+                pending_byte = raw_chunk[idx];
+                has_pending_byte = true;
+            }
+
+            if (out_samples > 0) {
+                if (speaker_->write_pcm(std::span{pcm_chunk.data(), out_samples}) != ESP_OK) {
+                    aborted_.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        }
+
+        if (!aborted_.load(std::memory_order_acquire)) {
+            (void)speaker_->play_silence(100);
+        }
+
+        xSemaphoreGive(done_sem_);
+        vTaskDelete(nullptr);
+    }
+
+    void stop(bool immediate) noexcept
+    {
+        if (!task_) {
+            return;
+        }
+        if (immediate) {
+            aborted_.store(true, std::memory_order_release);
+        }
+        finished_.store(true, std::memory_order_release);
+        xSemaphoreTake(done_sem_, portMAX_DELAY);
+        task_ = nullptr;
+
+        vSemaphoreDelete(done_sem_);
+        done_sem_ = nullptr;
+        vStreamBufferDelete(stream_buf_);
+        stream_buf_ = nullptr;
+        speaker_ = nullptr;
+    }
+
+    MAX98357A::Speaker *speaker_ = nullptr;
+    StreamBufferHandle_t stream_buf_ = nullptr;
+    SemaphoreHandle_t done_sem_ = nullptr;
+    TaskHandle_t task_ = nullptr;
+    size_t prebuffer_bytes_ = 0;
+    std::atomic<bool> finished_{false};
+    std::atomic<bool> aborted_{false};
+};
+
+void tts_test_task([[maybe_unused]] void *arg)
+{
+    MAX98357A::Speaker speaker;
+    const MAX98357A::Config spk_cfg{
+        .i2s_port = I2S_NUM_1,
+        .bclk_gpio = I2S_SPK_BCLK_GPIO,
+        .ws_gpio = I2S_SPK_WS_GPIO,
+        .dout_gpio = I2S_SPK_DOUT_GPIO,
+        .sd_gpio = I2S_SPK_SD_GPIO,
+        .sample_rate = TTS::DEFAULT_SAMPLE_RATE, // MiMo-V2.5-TTS pcm16 输出为 24kHz 单声道 16-bit
+        .slot_mode = I2S_SLOT_MODE_MONO,
+        .volume = 70,
+    };
+    if (const auto err = speaker.init(spk_cfg); err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize MAX98357A for TTS: %s", esp_err_to_name(err));
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    PcmStreamPlayer player;
+    // 32KB 环形缓冲（~680ms @ 24kHz PCM16），预缓冲 16KB（~340ms）后开播
+    if (const auto err = player.start(speaker, 32768, 16384); err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start PCM stream player: %s", esp_err_to_name(err));
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    TTS::Config tts_cfg;
+    tts_cfg.base_url = std::string{Milo::Secrets::TTS_BASE_URL};
+    tts_cfg.api_key = std::string{Milo::Secrets::TTS_API_KEY};
+    tts_cfg.model = std::string{Milo::Secrets::TTS_MODEL};
+    tts_cfg.api_mode = TTS::ApiMode::ChatCompletions;
+    tts_cfg.voice_prompt = std::string{Milo::TTS_VOICE_DESIGN_PROMPT};
+    tts_cfg.voice = std::string{Milo::Secrets::TTS_VOICE};
+    tts_cfg.audio_format = std::string{TTS::AudioFormat::PCM16};
+    tts_cfg.timeout_ms = 60000;
+
+    TTS::Client tts_client{std::move(tts_cfg)};
+
+    constexpr std::string_view TEST_TEXT =
+        "哥哥，你又找我什么事呀？先说好，太笨的问题我可是会笑话你的哦。";
+
+    ESP_LOGI(TAG, "Starting TTS streaming request to %.*s (model=%.*s)...",
+             static_cast<int>(Milo::Secrets::TTS_BASE_URL.size()),
+             Milo::Secrets::TTS_BASE_URL.data(),
+             static_cast<int>(Milo::Secrets::TTS_MODEL.size()),
+             Milo::Secrets::TTS_MODEL.data());
+
+    size_t total_audio_bytes = 0;
+    size_t audio_chunk_count = 0;
+
+    const esp_err_t err = tts_client.synthesize_stream(
+        TEST_TEXT,
+        [&](const TTS::StreamEvent &event) -> bool {
+            switch (event.type) {
+            case TTS::StreamEventType::Audio:
+                ++audio_chunk_count;
+                total_audio_bytes += event.audio.size();
+                if (audio_chunk_count == 1U) {
+                    ESP_LOGI(TAG, "Received first TTS audio chunk (%u bytes), buffering...",
+                             static_cast<unsigned>(event.audio.size()));
+                }
+                return player.push(event.audio);
+
+            case TTS::StreamEventType::Transcript:
+                std::printf("[TTS] %.*s\n",
+                            static_cast<int>(event.transcript.size()),
+                            event.transcript.data());
+                std::fflush(stdout);
+                break;
+
+            case TTS::StreamEventType::Usage:
+                ESP_LOGI(TAG, "TTS usage: prompt=%d, completion=%d, total=%d",
+                         event.usage.prompt_tokens,
+                         event.usage.completion_tokens,
+                         event.usage.total_tokens);
+                break;
+
+            case TTS::StreamEventType::Done:
+                ESP_LOGI(TAG, "TTS stream done (%u chunks, %u audio bytes, finish_reason=%.*s)",
+                         static_cast<unsigned>(audio_chunk_count),
+                         static_cast<unsigned>(total_audio_bytes),
+                         static_cast<int>(event.finish_reason.size()),
+                         event.finish_reason.data());
+                break;
+
+            case TTS::StreamEventType::Error:
+                ESP_LOGE(TAG, "TTS stream error (http=%d): %.*s",
+                         event.http_status,
+                         static_cast<int>(event.error_message.size()),
+                         event.error_message.data());
+                break;
+            }
+            return true;
+        });
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "TTS synthesize_stream failed: %s", esp_err_to_name(err));
+        player.abort();
+    } else {
+        // 等待播放任务把缓冲池中剩余音频全部播完
+        player.finish_and_wait();
+    }
+
+    vTaskDelete(nullptr);
+}
+
 } // namespace
 
 extern "C" void app_main()
@@ -434,6 +759,8 @@ extern "C" void app_main()
     }
 
     // HTTPS + cJSON 需要较大栈空间，使用独立任务运行测试
+    // xTaskCreate(speaker_test_task, "speaker_test", 8192, nullptr, 5, nullptr);
     // xTaskCreate(llm_test_task, "llm_test", 10240, nullptr, 5, nullptr);
-    xTaskCreate(stt_test_task, "stt_test", 12288, nullptr, 5, nullptr);
+    // xTaskCreate(stt_test_task, "stt_test", 12288, nullptr, 5, nullptr);
+    xTaskCreate(tts_test_task, "tts_test", 12288, nullptr, 5, nullptr);
 }
