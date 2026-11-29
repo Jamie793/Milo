@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -16,7 +15,6 @@
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
-#include "driver/i2s_std.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -24,6 +22,7 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#include "inmp441.hpp"
 #include "llm.hpp"
 #include "max98357a.hpp"
 #include "secrets.hpp"
@@ -40,10 +39,10 @@ constexpr int WIFI_MAX_RETRY = 5;
 constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
 constexpr EventBits_t WIFI_FAIL_BIT = BIT1;
 
-// I2S0 数字麦克风（如 INMP441 / ICS-43434）管脚定义（ESP32-S3 安全可用 IO，避开 Strapping/USB/PSRAM）
-constexpr gpio_num_t I2S_BCLK_GPIO = GPIO_NUM_4; // SCK / BCLK
-constexpr gpio_num_t I2S_WS_GPIO = GPIO_NUM_5;   // WS / LRCLK
-constexpr gpio_num_t I2S_DIN_GPIO = GPIO_NUM_6;  // SD / DOUT
+// I2S0 INMP441 数字麦克风管脚定义（ESP32-S3 安全可用 IO，避开 Strapping/USB/PSRAM）
+constexpr gpio_num_t I2S_MIC_BCLK_GPIO = GPIO_NUM_4; // SCK / BCLK
+constexpr gpio_num_t I2S_MIC_WS_GPIO = GPIO_NUM_5;   // WS / LRCLK
+constexpr gpio_num_t I2S_MIC_DIN_GPIO = GPIO_NUM_6;  // SD / DOUT
 
 // I2S1 MAX98357A 数字功放管脚定义（与麦克风独立 I2S 控制器，支持同时收发）
 constexpr gpio_num_t I2S_SPK_BCLK_GPIO = GPIO_NUM_15; // BCLK
@@ -51,80 +50,11 @@ constexpr gpio_num_t I2S_SPK_WS_GPIO = GPIO_NUM_16;   // LRC / LRCLK
 constexpr gpio_num_t I2S_SPK_DOUT_GPIO = GPIO_NUM_17; // DIN (ESP32 DOUT -> MAX98357A DIN)
 constexpr gpio_num_t I2S_SPK_SD_GPIO = GPIO_NUM_NC;   // 可选 SD 关断脚，未接则保持 GPIO_NUM_NC
 
-constexpr uint32_t STT_SAMPLE_RATE = 16000;
-constexpr uint32_t STT_RECORD_SECONDS = 3;
-constexpr size_t STT_WARMUP_SAMPLES = STT_SAMPLE_RATE / 10; // 丢弃前 100ms 麦克风上电瞬态
-constexpr size_t I2S_READ_CHUNK_SAMPLES = 512;
+constexpr uint32_t MIC_SAMPLE_RATE = INMP441::DEFAULT_SAMPLE_RATE;
+constexpr uint32_t MIC_RECORD_MS = 3000;
 
 EventGroupHandle_t s_wifi_event_group = nullptr;
 int s_retry_num = 0;
-
-class I2sRxChannel {
-public:
-    I2sRxChannel() = default;
-    ~I2sRxChannel() { reset(); }
-
-    I2sRxChannel(const I2sRxChannel &) = delete;
-    I2sRxChannel &operator=(const I2sRxChannel &) = delete;
-
-    [[nodiscard]] esp_err_t init(uint32_t sample_rate)
-    {
-        reset();
-
-        i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-        chan_cfg.auto_clear = true;
-        if (const auto err = i2s_new_channel(&chan_cfg, nullptr, &handle_); err != ESP_OK) {
-            return err;
-        }
-
-        i2s_std_config_t std_cfg{};
-        std_cfg.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate);
-        std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,
-                                                               I2S_SLOT_MODE_STEREO);
-        std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH; // 同时读取左右声道，自动兼容 L/R 接 GND 或 3.3V
-        std_cfg.gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED,
-            .bclk = I2S_BCLK_GPIO,
-            .ws = I2S_WS_GPIO,
-            .dout = I2S_GPIO_UNUSED,
-            .din = I2S_DIN_GPIO,
-            .invert_flags = {
-                .mclk_inv = false,
-                .bclk_inv = false,
-                .ws_inv = false,
-            },
-        };
-
-        if (const auto err = i2s_channel_init_std_mode(handle_, &std_cfg); err != ESP_OK) {
-            reset();
-            return err;
-        }
-        if (const auto err = i2s_channel_enable(handle_); err != ESP_OK) {
-            reset();
-            return err;
-        }
-        enabled_ = true;
-        return ESP_OK;
-    }
-
-    [[nodiscard]] i2s_chan_handle_t handle() const noexcept { return handle_; }
-
-    void reset() noexcept
-    {
-        if (handle_) {
-            if (enabled_) {
-                i2s_channel_disable(handle_);
-                enabled_ = false;
-            }
-            i2s_del_channel(handle_);
-            handle_ = nullptr;
-        }
-    }
-
-private:
-    i2s_chan_handle_t handle_ = nullptr;
-    bool enabled_ = false;
-};
 
 void wifi_event_handler([[maybe_unused]] void *arg,
                         esp_event_base_t event_base,
@@ -198,89 +128,41 @@ void wifi_event_handler([[maybe_unused]] void *arg,
     return ESP_FAIL;
 }
 
-[[nodiscard]] esp_err_t record_i2s_pcm(std::vector<int16_t> &out_pcm)
+[[nodiscard]] esp_err_t record_mic_pcm(std::vector<int16_t> &out_pcm)
 {
     ESP_LOGI(TAG, "Preparing to record in 1 second...");
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    I2sRxChannel mic;
-    if (const auto err = mic.init(STT_SAMPLE_RATE); err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize I2S microphone: %s", esp_err_to_name(err));
+    INMP441::Microphone mic;
+    const INMP441::Config mic_cfg{
+        .i2s_port = I2S_NUM_0,
+        .bclk_gpio = I2S_MIC_BCLK_GPIO,
+        .ws_gpio = I2S_MIC_WS_GPIO,
+        .din_gpio = I2S_MIC_DIN_GPIO,
+        .sample_rate = MIC_SAMPLE_RATE,
+        .channel_mode = INMP441::ChannelMode::Auto,
+    };
+    if (const auto err = mic.init(mic_cfg); err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize INMP441 microphone: %s", esp_err_to_name(err));
         return err;
     }
 
-    const size_t total_samples = static_cast<size_t>(STT_SAMPLE_RATE) * STT_RECORD_SECONDS;
-    out_pcm.clear();
-    out_pcm.reserve(total_samples);
-
-    std::array<int32_t, I2S_READ_CHUNK_SAMPLES * 2> raw_buf{};
-    size_t discarded = 0;
-    int32_t raw_min = std::numeric_limits<int32_t>::max();
-    int32_t raw_max = std::numeric_limits<int32_t>::min();
-    int32_t pcm_peak = 0;
-    uint64_t pcm_abs_sum = 0;
-    size_t left_non_zero = 0;
-    size_t right_non_zero = 0;
-
-    ESP_LOGI(TAG, "Recording %lu seconds via I2S (BCLK=IO%d, WS=IO%d, DIN=IO%d)...",
-             static_cast<unsigned long>(STT_RECORD_SECONDS),
-             static_cast<int>(I2S_BCLK_GPIO),
-             static_cast<int>(I2S_WS_GPIO),
-             static_cast<int>(I2S_DIN_GPIO));
-
-    while (out_pcm.size() < total_samples) {
-        size_t bytes_read = 0;
-        if (const auto err = i2s_channel_read(
-                mic.handle(),
-                raw_buf.data(),
-                raw_buf.size() * sizeof(int32_t),
-                &bytes_read,
-                pdMS_TO_TICKS(1000));
-            err != ESP_OK) {
-            ESP_LOGE(TAG, "i2s_channel_read failed: %s", esp_err_to_name(err));
-            return err;
-        }
-
-        const size_t frames = bytes_read / (sizeof(int32_t) * 2);
-        for (size_t i = 0; i < frames && out_pcm.size() < total_samples; ++i) {
-            if (discarded < STT_WARMUP_SAMPLES) {
-                ++discarded;
-                continue;
-            }
-            const int32_t left = raw_buf[i * 2];
-            const int32_t right = raw_buf[i * 2 + 1];
-            if (left != 0) {
-                ++left_non_zero;
-            }
-            if (right != 0) {
-                ++right_non_zero;
-            }
-            const int32_t raw = (left != 0) ? left : right;
-            raw_min = std::min(raw_min, raw);
-            raw_max = std::max(raw_max, raw);
-            // INMP441 为 32 位槽内 24 位左对齐数据，右移 14 位并限幅到 int16_t
-            const int32_t scaled = std::clamp<int32_t>(
-                raw >> 14,
-                std::numeric_limits<int16_t>::min(),
-                std::numeric_limits<int16_t>::max());
-            const int32_t abs_val = (scaled < 0) ? -scaled : scaled;
-            pcm_peak = std::max(pcm_peak, abs_val);
-            pcm_abs_sum += static_cast<uint64_t>(abs_val);
-            out_pcm.push_back(static_cast<int16_t>(scaled));
-        }
+    ESP_LOGI(TAG, "Recording %lu ms via INMP441...", static_cast<unsigned long>(MIC_RECORD_MS));
+    INMP441::CaptureStats stats{};
+    if (const auto err = mic.record_pcm(MIC_RECORD_MS, out_pcm, &stats); err != ESP_OK) {
+        ESP_LOGE(TAG, "INMP441 record_pcm failed: %s", esp_err_to_name(err));
+        return err;
     }
 
-    const uint32_t pcm_avg_abs =
-        out_pcm.empty() ? 0U : static_cast<uint32_t>(pcm_abs_sum / out_pcm.size());
     ESP_LOGI(TAG,
-             "Recording finished (%u samples, left_nz=%u, right_nz=%u, raw=[%ld..%ld], pcm_peak=%ld, pcm_avg_abs=%lu)",
-             static_cast<unsigned>(out_pcm.size()),
-             static_cast<unsigned>(left_non_zero),
-             static_cast<unsigned>(right_non_zero),
-             static_cast<long>(raw_min),
-             static_cast<long>(raw_max),
-             static_cast<long>(pcm_peak),
-             static_cast<unsigned long>(pcm_avg_abs));
+             "Recording finished (%u samples, left_nz=%u, right_nz=%u, raw=[%ld..%ld], pcm_peak=%d, pcm_avg_abs=%lu)",
+             static_cast<unsigned>(stats.samples),
+             static_cast<unsigned>(stats.left_non_zero),
+             static_cast<unsigned>(stats.right_non_zero),
+             static_cast<long>(stats.raw_min),
+             static_cast<long>(stats.raw_max),
+             static_cast<int>(stats.pcm_peak),
+             static_cast<unsigned long>(stats.pcm_avg_abs));
     return ESP_OK;
 }
 
@@ -373,7 +255,7 @@ void wifi_event_handler([[maybe_unused]] void *arg,
 [[maybe_unused]] void stt_test_task([[maybe_unused]] void *arg)
 {
     std::vector<int16_t> pcm_samples;
-    if (const auto err = record_i2s_pcm(pcm_samples); err != ESP_OK) {
+    if (const auto err = record_mic_pcm(pcm_samples); err != ESP_OK) {
         vTaskDelete(nullptr);
         return;
     }
@@ -402,7 +284,7 @@ void wifi_event_handler([[maybe_unused]] void *arg,
     const esp_err_t err = stt_client.transcribe_pcm(
         pcm_samples,
         STT::PcmFormat{
-            .sample_rate = STT_SAMPLE_RATE,
+            .sample_rate = MIC_SAMPLE_RATE,
             .channels = 1,
             .bits_per_sample = 16,
         },
@@ -438,7 +320,7 @@ void wifi_event_handler([[maybe_unused]] void *arg,
         .ws_gpio = I2S_SPK_WS_GPIO,
         .dout_gpio = I2S_SPK_DOUT_GPIO,
         .sd_gpio = I2S_SPK_SD_GPIO,
-        .sample_rate = STT_SAMPLE_RATE,
+        .sample_rate = MIC_SAMPLE_RATE,
         .slot_mode = I2S_SLOT_MODE_MONO,
         .volume = 60,
     };
@@ -457,7 +339,7 @@ void wifi_event_handler([[maybe_unused]] void *arg,
 
     // 录 3 秒麦克风音频并通过 MAX98357A 回放，验证全链路音频 I/O
     std::vector<int16_t> pcm_samples;
-    if (record_i2s_pcm(pcm_samples) == ESP_OK && !pcm_samples.empty()) {
+    if (record_mic_pcm(pcm_samples) == ESP_OK && !pcm_samples.empty()) {
         ESP_LOGI(TAG, "Playing back recorded PCM (%u samples)...",
                  static_cast<unsigned>(pcm_samples.size()));
         if (const auto err = speaker.write_pcm(pcm_samples); err != ESP_OK) {
