@@ -15,7 +15,8 @@
   - 对外公开 API 放在 `<Module>` 下；模块内部跨 `.cpp` 共享的实现放在 `<Module>::Detail` 下。
   - 仅当前 `.cpp` 文件私有的辅助函数、常量和局部类型放在匿名命名空间 `namespace { ... }` 中，禁止使用文件级 `static`。
 - **类型（`class` / `struct` / `enum class` / `using` 别名）**：大驼峰（如 `Client`、`StreamEvent`、`JsonPtr`）。
-- **函数、变量与编译期常量**：统一蛇形命名（`snake_case`，如 `default_timeout_ms`、`tag`）；类的私有成员变量加末尾下划线（如 `config_`、`line_buf_`）。
+- **函数与变量**：蛇形命名（`snake_case`）；类的私有成员变量加末尾下划线（如 `config_`、`line_buf_`）。
+- **编译期常量**：全大写蛇形命名（`UPPER_SNAKE_CASE`，如 `DEFAULT_TIMEOUT_MS`、`TAG`、`SYSTEM_PROMPT`）。
 
 ## 3. 现代 C++17+ 语法要求
 
