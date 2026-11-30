@@ -1,0 +1,30 @@
+#pragma once
+
+#include <cstdint>
+
+#include "bsp_mic.hpp"
+#include "bsp_pins.hpp"
+#include "bsp_speaker.hpp"
+#include "bsp_types.hpp"
+
+namespace BSP {
+
+[[nodiscard]] constexpr MicConfig default_mic_config(
+    uint32_t sample_rate = MIC_DEFAULT_SAMPLE_RATE) noexcept
+{
+    return MicConfig{
+        .sample_rate = sample_rate,
+    };
+}
+
+[[nodiscard]] constexpr SpeakerConfig default_speaker_config(
+    uint32_t sample_rate = SPEAKER_DEFAULT_SAMPLE_RATE,
+    uint8_t volume = SPEAKER_DEFAULT_VOLUME) noexcept
+{
+    return SpeakerConfig{
+        .sample_rate = sample_rate,
+        .volume = volume,
+    };
+}
+
+} // namespace BSP

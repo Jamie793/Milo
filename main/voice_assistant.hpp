@@ -6,10 +6,9 @@
 #include <string>
 #include <vector>
 
+#include "bsp.hpp"
 #include "esp_err.h"
-#include "inmp441.hpp"
 #include "llm.hpp"
-#include "max98357a.hpp"
 #include "stt.hpp"
 #include "tts.hpp"
 #include "wake_word.hpp"
@@ -39,8 +38,8 @@ enum class State {
  * @brief Aggregated configuration for the full streaming voice assistant loop.
  */
 struct Config {
-    INMP441::Config mic{};
-    MAX98357A::Config speaker{};
+    BSP::MicConfig mic{};
+    BSP::SpeakerConfig speaker{};
     WakeWord::Config wake_word{};
 
     STT::Config stt{};

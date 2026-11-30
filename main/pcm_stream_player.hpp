@@ -8,13 +8,13 @@
 #include <memory>
 #include <span>
 
+#include "bsp.hpp"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
-#include "max98357a.hpp"
 
 namespace VoiceAssistant::Detail {
 
@@ -42,7 +42,7 @@ public:
     PcmStreamPlayer(const PcmStreamPlayer &) = delete;
     PcmStreamPlayer &operator=(const PcmStreamPlayer &) = delete;
 
-    [[nodiscard]] esp_err_t start(MAX98357A::Speaker &speaker,
+    [[nodiscard]] esp_err_t start(BSP::Speaker &speaker,
                                   size_t buffer_bytes = 65536,
                                   size_t prebuffer_bytes = 12288)
     {
@@ -164,7 +164,7 @@ private:
             }
 
             if (out_samples > 0) {
-                if (speaker_->write_pcm(std::span{pcm_chunk.data(), out_samples}) != ESP_OK) {
+                if (!BSP::is_ok(speaker_->write_pcm(std::span{pcm_chunk.data(), out_samples}))) {
                     aborted_.store(true, std::memory_order_release);
                     break;
                 }
@@ -199,7 +199,7 @@ private:
         speaker_ = nullptr;
     }
 
-    MAX98357A::Speaker *speaker_ = nullptr;
+    BSP::Speaker *speaker_ = nullptr;
     PsramBufferPtr storage_;
     StaticStreamBuffer_t stream_struct_{};
     StreamBufferHandle_t stream_buf_ = nullptr;

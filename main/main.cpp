@@ -6,7 +6,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 
-#include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -14,6 +13,7 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#include "bsp.hpp"
 #include "secrets.hpp"
 #include "system_prompt.hpp"
 #include "voice_assistant.hpp"
@@ -26,17 +26,6 @@ constexpr int WIFI_MAX_RETRY = 5;
 
 constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
 constexpr EventBits_t WIFI_FAIL_BIT = BIT1;
-
-// I2S0 INMP441 数字麦克风管脚定义（ESP32-S3 安全可用 IO，避开 Strapping/USB/PSRAM）
-constexpr gpio_num_t I2S_MIC_BCLK_GPIO = GPIO_NUM_4; // SCK / BCLK
-constexpr gpio_num_t I2S_MIC_WS_GPIO = GPIO_NUM_5;   // WS / LRCLK
-constexpr gpio_num_t I2S_MIC_DIN_GPIO = GPIO_NUM_6;  // SD / DOUT
-
-// I2S1 MAX98357A 数字功放管脚定义（与麦克风独立 I2S 控制器，支持同时收发）
-constexpr gpio_num_t I2S_SPK_BCLK_GPIO = GPIO_NUM_15; // BCLK
-constexpr gpio_num_t I2S_SPK_WS_GPIO = GPIO_NUM_16;   // LRC / LRCLK
-constexpr gpio_num_t I2S_SPK_DOUT_GPIO = GPIO_NUM_17; // DIN (ESP32 DOUT -> MAX98357A DIN)
-constexpr gpio_num_t I2S_SPK_SD_GPIO = GPIO_NUM_NC;   // 可选 SD 关断脚，未接则保持 GPIO_NUM_NC
 
 EventGroupHandle_t s_wifi_event_group = nullptr;
 int s_retry_num = 0;
@@ -119,27 +108,11 @@ void wifi_event_handler([[maybe_unused]] void *arg,
     auto cfg_ptr = std::make_unique<VoiceAssistant::Config>();
     auto &cfg = *cfg_ptr;
 
-    // 1. INMP441 麦克风（16kHz 单声道，供 ESP-SR AFE/MultiNet7/VADNet1 与 STT 使用）
-    cfg.mic = INMP441::Config{
-        .i2s_port = I2S_NUM_0,
-        .bclk_gpio = I2S_MIC_BCLK_GPIO,
-        .ws_gpio = I2S_MIC_WS_GPIO,
-        .din_gpio = I2S_MIC_DIN_GPIO,
-        .sample_rate = WakeWord::SAMPLE_RATE,
-        .channel_mode = INMP441::ChannelMode::Auto,
-    };
+    // 1. 板级麦克风配置（16kHz 单声道，供 ESP-SR AFE/MultiNet7/VADNet1 与 STT 使用）
+    cfg.mic = BSP::default_mic_config(WakeWord::SAMPLE_RATE);
 
-    // 2. MAX98357A 功放（24kHz 单声道，匹配 MiMo-V2.5-TTS pcm16 流式输出）
-    cfg.speaker = MAX98357A::Config{
-        .i2s_port = I2S_NUM_1,
-        .bclk_gpio = I2S_SPK_BCLK_GPIO,
-        .ws_gpio = I2S_SPK_WS_GPIO,
-        .dout_gpio = I2S_SPK_DOUT_GPIO,
-        .sd_gpio = I2S_SPK_SD_GPIO,
-        .sample_rate = TTS::DEFAULT_SAMPLE_RATE,
-        .slot_mode = I2S_SLOT_MODE_MONO,
-        .volume = 100,
-    };
+    // 2. 板级功放配置（24kHz 单声道，匹配 MiMo-V2.5-TTS pcm16 流式输出）
+    cfg.speaker = BSP::default_speaker_config(TTS::DEFAULT_SAMPLE_RATE, 100);
 
     // 3. ESP-SR MultiNet7 自定义中文唤醒词 + VADNet1 端点检测
     cfg.wake_word.wake_phrases = {

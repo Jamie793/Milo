@@ -146,8 +146,8 @@ private:
 struct Assistant::Impl {
     Config config;
 
-    INMP441::Microphone mic;
-    MAX98357A::Speaker speaker;
+    BSP::Microphone mic;
+    BSP::Speaker speaker;
     WakeWord::Engine wake_engine;
 
     std::unique_ptr<STT::Client> stt_client;
@@ -181,15 +181,15 @@ struct Assistant::Impl {
         stop();
         config = cfg;
 
-        if (const auto err = speaker.init(config.speaker); err != ESP_OK) {
-            ESP_LOGE(TAG, "Speaker init failed: %s", esp_err_to_name(err));
-            return err;
+        if (const auto status = speaker.init(config.speaker); !BSP::is_ok(status)) {
+            ESP_LOGE(TAG, "Speaker init failed: %s", BSP::status_name(status));
+            return ESP_FAIL;
         }
 
-        if (const auto err = mic.init(config.mic); err != ESP_OK) {
-            ESP_LOGE(TAG, "Microphone init failed: %s", esp_err_to_name(err));
+        if (const auto status = mic.init(config.mic); !BSP::is_ok(status)) {
+            ESP_LOGE(TAG, "Microphone init failed: %s", BSP::status_name(status));
             stop();
-            return err;
+            return ESP_FAIL;
         }
 
         if (const auto err = wake_engine.init(config.wake_word); err != ESP_OK) {
@@ -350,8 +350,8 @@ struct Assistant::Impl {
             mic_paused_ack.store(false, std::memory_order_release);
 
             size_t samples_read = 0;
-            if (const auto err = mic.read_pcm(pcm_buf, &samples_read, 200);
-                err == ESP_OK && samples_read == chunk) {
+            if (const auto status = mic.read_pcm(pcm_buf, &samples_read, 200);
+                BSP::is_ok(status) && samples_read == chunk) {
                 wake_engine.feed(pcm_buf);
             }
         }
