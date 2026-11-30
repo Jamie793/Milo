@@ -1,107 +1,21 @@
-#include <algorithm>
 #include <memory>
 #include <string>
-#include <string_view>
-
-#include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 
 #include "esp_err.h"
-#include "esp_event.h"
 #include "esp_log.h"
-#include "esp_netif.h"
-#include "esp_wifi.h"
 #include "nvs_flash.h"
 
 #include "bsp.hpp"
 #include "secrets.hpp"
 #include "system_prompt.hpp"
 #include "voice_assistant.hpp"
+#include "wifi.hpp"
 
 namespace {
 
 constexpr const char *TAG = "MILO_MAIN";
 
-constexpr int WIFI_MAX_RETRY = 5;
-
-constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
-constexpr EventBits_t WIFI_FAIL_BIT = BIT1;
-
-EventGroupHandle_t s_wifi_event_group = nullptr;
-int s_retry_num = 0;
 std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
-
-void wifi_event_handler([[maybe_unused]] void *arg,
-                        esp_event_base_t event_base,
-                        int32_t event_id,
-                        void *event_data)
-{
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (s_retry_num < WIFI_MAX_RETRY) {
-            s_retry_num++;
-            ESP_LOGW(TAG, "Wi-Fi disconnected, retrying (%d/%d)...", s_retry_num, WIFI_MAX_RETRY);
-            esp_wifi_connect();
-        } else {
-            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
-        }
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        const auto *event = static_cast<const ip_event_got_ip_t *>(event_data);
-        ESP_LOGI(TAG, "Wi-Fi connected, IP: " IPSTR, IP2STR(&event->ip_info.ip));
-        s_retry_num = 0;
-        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-    }
-}
-
-[[nodiscard]] esp_err_t wifi_connect_sta()
-{
-    s_wifi_event_group = xEventGroupCreate();
-    if (!s_wifi_event_group) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, nullptr, nullptr));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, nullptr, nullptr));
-
-    wifi_config_t wifi_cfg{};
-    std::copy_n(Milo::Secrets::WIFI_SSID.data(),
-                std::min(Milo::Secrets::WIFI_SSID.size(), sizeof(wifi_cfg.sta.ssid) - 1),
-                wifi_cfg.sta.ssid);
-    std::copy_n(Milo::Secrets::WIFI_PASS.data(),
-                std::min(Milo::Secrets::WIFI_PASS.size(), sizeof(wifi_cfg.sta.password) - 1),
-                wifi_cfg.sta.password);
-    wifi_cfg.sta.threshold.authmode =
-        Milo::Secrets::WIFI_PASS.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
-
-    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID: %.*s",
-             static_cast<int>(Milo::Secrets::WIFI_SSID.size()), Milo::Secrets::WIFI_SSID.data());
-    const EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-                                                 WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                                 pdFALSE,
-                                                 pdFALSE,
-                                                 portMAX_DELAY);
-
-    if (bits & WIFI_CONNECTED_BIT) {
-        return ESP_OK;
-    }
-    ESP_LOGE(TAG, "Failed to connect to Wi-Fi SSID: %.*s",
-             static_cast<int>(Milo::Secrets::WIFI_SSID.size()), Milo::Secrets::WIFI_SSID.data());
-    return ESP_FAIL;
-}
 
 [[nodiscard]] std::unique_ptr<VoiceAssistant::Config> build_assistant_config()
 {
@@ -175,7 +89,11 @@ extern "C" void app_main()
     }
     ESP_ERROR_CHECK(ret);
 
-    if (wifi_connect_sta() != ESP_OK) {
+    const WiFi::StaConfig wifi_cfg{
+        .ssid = Milo::Secrets::WIFI_SSID,
+        .password = Milo::Secrets::WIFI_PASS,
+    };
+    if (WiFi::connect_sta(wifi_cfg) != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi not connected, aborting startup.");
         return;
     }
