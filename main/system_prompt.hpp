@@ -81,9 +81,7 @@ inline constexpr std::string_view SYSTEM_PROMPT = R"MILO_PROMPT(# 人格设定
 6. “哥哥，你又找我什么事呀？先说好，太笨的问题我可是会笑话你的哦～”)MILO_PROMPT";
 
 // 小米 MiMo-V2.5-TTS-VoiceDesign 音色设计提示词（贴合米诺“元气毒舌小正太弟弟”人格）
-inline constexpr std::string_view TTS_VOICE_DESIGN_PROMPT =
-    "清澈明亮的11岁左右中文元气正太少年音，声线清脆干净、充满活力，不油腻也不过度卖萌。"
-    "吐字清晰利落，语速略偏快且富有节奏感，语气自然口语化，带着小大人般的俏皮机灵与轻微嫌弃的调侃感，"
-    "尾音偶尔轻快上扬，透着乖巧撒娇和温柔的底色。近距离清晰自然的人声质感，表达生动有亲和力。";
+inline constexpr std::string_view TTS_VOICE_DESIGN_PROMPT = "16岁左右中文元气少年音，奶声奶气，声线清脆干净、充满活力，"
+"吐字清晰利落，语速略偏快且富有节奏感，语气自然口语化，尾音偶尔轻快上扬，透着乖巧撒娇和温柔的底色。近距离清晰自然的人声质感，表达生动有亲和力。";
 
 } // namespace Milo
