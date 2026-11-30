@@ -1,18 +1,10 @@
 #include <algorithm>
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <cstdio>
-#include <span>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
-#include "freertos/semphr.h"
-#include "freertos/stream_buffer.h"
-#include "freertos/task.h"
 
 #include "driver/gpio.h"
 #include "esp_err.h"
@@ -22,13 +14,9 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
-#include "inmp441.hpp"
-#include "llm.hpp"
-#include "max98357a.hpp"
 #include "secrets.hpp"
-#include "stt.hpp"
 #include "system_prompt.hpp"
-#include "tts.hpp"
+#include "voice_assistant.hpp"
 
 namespace {
 
@@ -50,11 +38,9 @@ constexpr gpio_num_t I2S_SPK_WS_GPIO = GPIO_NUM_16;   // LRC / LRCLK
 constexpr gpio_num_t I2S_SPK_DOUT_GPIO = GPIO_NUM_17; // DIN (ESP32 DOUT -> MAX98357A DIN)
 constexpr gpio_num_t I2S_SPK_SD_GPIO = GPIO_NUM_NC;   // 可选 SD 关断脚，未接则保持 GPIO_NUM_NC
 
-constexpr uint32_t MIC_SAMPLE_RATE = INMP441::DEFAULT_SAMPLE_RATE;
-constexpr uint32_t MIC_RECORD_MS = 3000;
-
 EventGroupHandle_t s_wifi_event_group = nullptr;
 int s_retry_num = 0;
+std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
 
 void wifi_event_handler([[maybe_unused]] void *arg,
                         esp_event_base_t event_base,
@@ -79,7 +65,7 @@ void wifi_event_handler([[maybe_unused]] void *arg,
     }
 }
 
-[[maybe_unused]] [[nodiscard]] esp_err_t wifi_connect_sta()
+[[nodiscard]] esp_err_t wifi_connect_sta()
 {
     s_wifi_event_group = xEventGroupCreate();
     if (!s_wifi_event_group) {
@@ -128,500 +114,81 @@ void wifi_event_handler([[maybe_unused]] void *arg,
     return ESP_FAIL;
 }
 
-[[nodiscard]] esp_err_t record_mic_pcm(std::vector<int16_t> &out_pcm)
+[[nodiscard]] std::unique_ptr<VoiceAssistant::Config> build_assistant_config()
 {
-    ESP_LOGI(TAG, "Preparing to record in 1 second...");
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    auto cfg_ptr = std::make_unique<VoiceAssistant::Config>();
+    auto &cfg = *cfg_ptr;
 
-    INMP441::Microphone mic;
-    const INMP441::Config mic_cfg{
+    // 1. INMP441 麦克风（16kHz 单声道，供 ESP-SR AFE/MultiNet7/VADNet1 与 STT 使用）
+    cfg.mic = INMP441::Config{
         .i2s_port = I2S_NUM_0,
         .bclk_gpio = I2S_MIC_BCLK_GPIO,
         .ws_gpio = I2S_MIC_WS_GPIO,
         .din_gpio = I2S_MIC_DIN_GPIO,
-        .sample_rate = MIC_SAMPLE_RATE,
+        .sample_rate = WakeWord::SAMPLE_RATE,
         .channel_mode = INMP441::ChannelMode::Auto,
     };
-    if (const auto err = mic.init(mic_cfg); err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize INMP441 microphone: %s", esp_err_to_name(err));
-        return err;
-    }
 
-    ESP_LOGI(TAG, "Recording %lu ms via INMP441...", static_cast<unsigned long>(MIC_RECORD_MS));
-    INMP441::CaptureStats stats{};
-    if (const auto err = mic.record_pcm(MIC_RECORD_MS, out_pcm, &stats); err != ESP_OK) {
-        ESP_LOGE(TAG, "INMP441 record_pcm failed: %s", esp_err_to_name(err));
-        return err;
-    }
-
-    ESP_LOGI(TAG,
-             "Recording finished (%u samples, left_nz=%u, right_nz=%u, raw=[%ld..%ld], pcm_peak=%d, pcm_avg_abs=%lu)",
-             static_cast<unsigned>(stats.samples),
-             static_cast<unsigned>(stats.left_non_zero),
-             static_cast<unsigned>(stats.right_non_zero),
-             static_cast<long>(stats.raw_min),
-             static_cast<long>(stats.raw_max),
-             static_cast<int>(stats.pcm_peak),
-             static_cast<unsigned long>(stats.pcm_avg_abs));
-    return ESP_OK;
-}
-
-[[maybe_unused]] void llm_test_task([[maybe_unused]] void *arg)
-{
-    LLM::Config cfg;
-    cfg.base_url = std::string{Milo::Secrets::LLM_BASE_URL};
-    cfg.api_key = std::string{Milo::Secrets::LLM_API_KEY};
-    cfg.model = std::string{Milo::Secrets::LLM_MODEL};
-    cfg.timeout_ms = 60000;
-
-    LLM::Client client{std::move(cfg)};
-
-    LLM::Params params;
-    params.temperature = 0.7f;
-    params.max_tokens = 512;
-    params.custom["stream_options"] = LLM::RawJson{R"({"include_usage":true})"};
-
-    const std::array messages = {
-        LLM::Message::system(Milo::SYSTEM_PROMPT),
-        LLM::Message::user("请用三句话介绍一下你自己。"),
-    };
-
-    ESP_LOGI(TAG, "Starting LLM streaming request to %.*s (model=%.*s)...",
-             static_cast<int>(Milo::Secrets::LLM_BASE_URL.size()),
-             Milo::Secrets::LLM_BASE_URL.data(),
-             static_cast<int>(Milo::Secrets::LLM_MODEL.size()),
-             Milo::Secrets::LLM_MODEL.data());
-
-    bool in_reasoning = false;
-    bool in_content = false;
-
-    const esp_err_t err = client.chat_stream(
-        messages,
-        [&](const LLM::StreamEvent &event) -> bool {
-            switch (event.type) {
-            case LLM::StreamEventType::Reasoning:
-                if (!in_reasoning) {
-                    std::printf("\n[Reasoning] ");
-                    in_reasoning = true;
-                }
-                std::fwrite(event.delta.data(), 1, event.delta.size(), stdout);
-                std::fflush(stdout);
-                break;
-
-            case LLM::StreamEventType::Content:
-                if (!in_content) {
-                    std::printf("\n[Assistant] ");
-                    in_content = true;
-                }
-                std::fwrite(event.delta.data(), 1, event.delta.size(), stdout);
-                std::fflush(stdout);
-                break;
-
-            case LLM::StreamEventType::Usage:
-                ESP_LOGI(TAG, "Usage: prompt=%d, completion=%d, total=%d",
-                         event.usage.prompt_tokens,
-                         event.usage.completion_tokens,
-                         event.usage.total_tokens);
-                break;
-
-            case LLM::StreamEventType::Done:
-                std::printf("\n");
-                std::fflush(stdout);
-                ESP_LOGI(TAG, "Stream done (finish_reason=%.*s)",
-                         static_cast<int>(event.finish_reason.size()),
-                         event.finish_reason.data());
-                break;
-
-            case LLM::StreamEventType::Error:
-                std::printf("\n");
-                std::fflush(stdout);
-                ESP_LOGE(TAG, "Stream error (http=%d): %.*s",
-                         event.http_status,
-                         static_cast<int>(event.delta.size()),
-                         event.delta.data());
-                break;
-            }
-            return true;
-        },
-        params);
-
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "chat_stream failed: %s", esp_err_to_name(err));
-    }
-
-    vTaskDelete(nullptr);
-}
-
-[[maybe_unused]] void stt_test_task([[maybe_unused]] void *arg)
-{
-    std::vector<int16_t> pcm_samples;
-    if (const auto err = record_mic_pcm(pcm_samples); err != ESP_OK) {
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    STT::Config cfg;
-    cfg.base_url = std::string{Milo::Secrets::STT_BASE_URL};
-    cfg.api_key = std::string{Milo::Secrets::STT_API_KEY};
-    cfg.model = std::string{Milo::Secrets::STT_MODEL};
-    // 小米 MiMo-V2.5-ASR 走 /v1/chat/completions (input_audio base64)；
-    // 若切换为 OpenAI Whisper / Groq / SiliconFlow 等 /audio/transcriptions 接口，改为 AudioTranscriptions 即可
-    cfg.api_mode = STT::ApiMode::ChatCompletions;
-    cfg.timeout_ms = 60000;
-
-    STT::Client stt_client{std::move(cfg)};
-
-    STT::Params params;
-    params.language = "zh";
-
-    ESP_LOGI(TAG, "Sending audio to STT %.*s (model=%.*s)...",
-             static_cast<int>(Milo::Secrets::STT_BASE_URL.size()),
-             Milo::Secrets::STT_BASE_URL.data(),
-             static_cast<int>(Milo::Secrets::STT_MODEL.size()),
-             Milo::Secrets::STT_MODEL.data());
-
-    STT::Response resp;
-    const esp_err_t err = stt_client.transcribe_pcm(
-        pcm_samples,
-        STT::PcmFormat{
-            .sample_rate = MIC_SAMPLE_RATE,
-            .channels = 1,
-            .bits_per_sample = 16,
-        },
-        resp,
-        params);
-
-    pcm_samples.clear();
-    pcm_samples.shrink_to_fit();
-
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "STT failed (%s, http=%d): %s",
-                 esp_err_to_name(err), resp.http_status, resp.error_message.c_str());
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    std::printf("\n[STT] %s\n", resp.text.c_str());
-    std::fflush(stdout);
-
-    if (resp.duration) {
-        ESP_LOGI(TAG, "STT duration: %.2fs", *resp.duration);
-    }
-
-    vTaskDelete(nullptr);
-}
-
-[[maybe_unused]] void speaker_test_task([[maybe_unused]] void *arg)
-{
-    MAX98357A::Speaker speaker;
-    const MAX98357A::Config cfg{
+    // 2. MAX98357A 功放（24kHz 单声道，匹配 MiMo-V2.5-TTS pcm16 流式输出）
+    cfg.speaker = MAX98357A::Config{
         .i2s_port = I2S_NUM_1,
         .bclk_gpio = I2S_SPK_BCLK_GPIO,
         .ws_gpio = I2S_SPK_WS_GPIO,
         .dout_gpio = I2S_SPK_DOUT_GPIO,
         .sd_gpio = I2S_SPK_SD_GPIO,
-        .sample_rate = MIC_SAMPLE_RATE,
+        .sample_rate = TTS::DEFAULT_SAMPLE_RATE,
         .slot_mode = I2S_SLOT_MODE_MONO,
-        .volume = 60,
+        .volume = 100,
     };
 
-    if (const auto err = speaker.init(cfg); err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize MAX98357A: %s", esp_err_to_name(err));
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    ESP_LOGI(TAG, "Playing MAX98357A startup chime...");
-    (void)speaker.play_tone(880, 180);
-    (void)speaker.play_silence(60);
-    (void)speaker.play_tone(1175, 240);
-    (void)speaker.play_silence(100);
-
-    // 录 3 秒麦克风音频并通过 MAX98357A 回放，验证全链路音频 I/O
-    std::vector<int16_t> pcm_samples;
-    if (record_mic_pcm(pcm_samples) == ESP_OK && !pcm_samples.empty()) {
-        ESP_LOGI(TAG, "Playing back recorded PCM (%u samples)...",
-                 static_cast<unsigned>(pcm_samples.size()));
-        if (const auto err = speaker.write_pcm(pcm_samples); err != ESP_OK) {
-            ESP_LOGE(TAG, "Speaker playback failed: %s", esp_err_to_name(err));
-        }
-        (void)speaker.play_silence(100);
-    }
-
-    ESP_LOGI(TAG, "MAX98357A test completed.");
-    vTaskDelete(nullptr);
-}
-
-/**
- * @brief Decoupled producer/consumer PCM16 stream player using a FreeRTOS StreamBuffer.
- *
- * Absorbs Wi-Fi / HTTPS / SSE chunk jitter via pre-buffering so I2S DMA never underruns.
- */
-class PcmStreamPlayer {
-public:
-    PcmStreamPlayer() = default;
-    ~PcmStreamPlayer() { stop(true); }
-
-    PcmStreamPlayer(const PcmStreamPlayer &) = delete;
-    PcmStreamPlayer &operator=(const PcmStreamPlayer &) = delete;
-
-    [[nodiscard]] esp_err_t start(MAX98357A::Speaker &speaker,
-                                  size_t buffer_bytes = 32768,
-                                  size_t prebuffer_bytes = 16384)
-    {
-        stop(true);
-
-        speaker_ = &speaker;
-        prebuffer_bytes_ = std::min(prebuffer_bytes, buffer_bytes / 2U);
-        finished_.store(false, std::memory_order_release);
-        aborted_.store(false, std::memory_order_release);
-
-        stream_buf_ = xStreamBufferCreate(buffer_bytes, 1);
-        if (!stream_buf_) {
-            return ESP_ERR_NO_MEM;
-        }
-        done_sem_ = xSemaphoreCreateBinary();
-        if (!done_sem_) {
-            vStreamBufferDelete(stream_buf_);
-            stream_buf_ = nullptr;
-            return ESP_ERR_NO_MEM;
-        }
-
-        const BaseType_t ok =
-            xTaskCreate(&PcmStreamPlayer::playback_task_entry, "pcm_play", 4096, this, 6, &task_);
-        if (ok != pdPASS) {
-            vSemaphoreDelete(done_sem_);
-            done_sem_ = nullptr;
-            vStreamBufferDelete(stream_buf_);
-            stream_buf_ = nullptr;
-            return ESP_ERR_NO_MEM;
-        }
-        return ESP_OK;
-    }
-
-    [[nodiscard]] bool push(std::span<const uint8_t> data)
-    {
-        if (!stream_buf_ || aborted_.load(std::memory_order_acquire)) {
-            return false;
-        }
-        size_t offset = 0;
-        while (offset < data.size()) {
-            if (aborted_.load(std::memory_order_acquire)) {
-                return false;
-            }
-            const size_t sent = xStreamBufferSend(stream_buf_,
-                                                  data.data() + offset,
-                                                  data.size() - offset,
-                                                  pdMS_TO_TICKS(100));
-            offset += sent;
-        }
-        return true;
-    }
-
-    void finish_and_wait() { stop(false); }
-
-    void abort() { stop(true); }
-
-private:
-    static void playback_task_entry(void *arg)
-    {
-        static_cast<PcmStreamPlayer *>(arg)->playback_loop();
-    }
-
-    void playback_loop()
-    {
-        // 等待预缓冲达到阈值或生产端已结束，避免开播即欠载断续
-        while (!aborted_.load(std::memory_order_acquire) &&
-               !finished_.load(std::memory_order_acquire) &&
-               xStreamBufferBytesAvailable(stream_buf_) < prebuffer_bytes_) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-
-        std::array<uint8_t, 1024> raw_chunk{};
-        std::array<int16_t, 513> pcm_chunk{};
-        bool has_pending_byte = false;
-        uint8_t pending_byte = 0;
-
-        while (!aborted_.load(std::memory_order_acquire)) {
-            const size_t received = xStreamBufferReceive(
-                stream_buf_, raw_chunk.data(), raw_chunk.size(), pdMS_TO_TICKS(50));
-            if (received == 0) {
-                if (finished_.load(std::memory_order_acquire)) {
-                    break;
-                }
-                continue;
-            }
-
-            size_t idx = 0;
-            size_t out_samples = 0;
-            if (has_pending_byte) {
-                pcm_chunk[out_samples++] = static_cast<int16_t>(
-                    static_cast<uint16_t>(pending_byte) |
-                    (static_cast<uint16_t>(raw_chunk[0]) << 8U));
-                has_pending_byte = false;
-                idx = 1;
-            }
-
-            while (idx + 1U < received) {
-                pcm_chunk[out_samples++] = static_cast<int16_t>(
-                    static_cast<uint16_t>(raw_chunk[idx]) |
-                    (static_cast<uint16_t>(raw_chunk[idx + 1U]) << 8U));
-                idx += 2U;
-            }
-            if (idx < received) {
-                pending_byte = raw_chunk[idx];
-                has_pending_byte = true;
-            }
-
-            if (out_samples > 0) {
-                if (speaker_->write_pcm(std::span{pcm_chunk.data(), out_samples}) != ESP_OK) {
-                    aborted_.store(true, std::memory_order_release);
-                    break;
-                }
-            }
-        }
-
-        if (!aborted_.load(std::memory_order_acquire)) {
-            (void)speaker_->play_silence(100);
-        }
-
-        xSemaphoreGive(done_sem_);
-        vTaskDelete(nullptr);
-    }
-
-    void stop(bool immediate) noexcept
-    {
-        if (!task_) {
-            return;
-        }
-        if (immediate) {
-            aborted_.store(true, std::memory_order_release);
-        }
-        finished_.store(true, std::memory_order_release);
-        xSemaphoreTake(done_sem_, portMAX_DELAY);
-        task_ = nullptr;
-
-        vSemaphoreDelete(done_sem_);
-        done_sem_ = nullptr;
-        vStreamBufferDelete(stream_buf_);
-        stream_buf_ = nullptr;
-        speaker_ = nullptr;
-    }
-
-    MAX98357A::Speaker *speaker_ = nullptr;
-    StreamBufferHandle_t stream_buf_ = nullptr;
-    SemaphoreHandle_t done_sem_ = nullptr;
-    TaskHandle_t task_ = nullptr;
-    size_t prebuffer_bytes_ = 0;
-    std::atomic<bool> finished_{false};
-    std::atomic<bool> aborted_{false};
-};
-
-void tts_test_task([[maybe_unused]] void *arg)
-{
-    MAX98357A::Speaker speaker;
-    const MAX98357A::Config spk_cfg{
-        .i2s_port = I2S_NUM_1,
-        .bclk_gpio = I2S_SPK_BCLK_GPIO,
-        .ws_gpio = I2S_SPK_WS_GPIO,
-        .dout_gpio = I2S_SPK_DOUT_GPIO,
-        .sd_gpio = I2S_SPK_SD_GPIO,
-        .sample_rate = TTS::DEFAULT_SAMPLE_RATE, // MiMo-V2.5-TTS pcm16 输出为 24kHz 单声道 16-bit
-        .slot_mode = I2S_SLOT_MODE_MONO,
-        .volume = 70,
+    // 3. ESP-SR MultiNet7 自定义中文唤醒词 + VADNet1 端点检测
+    cfg.wake_word.wake_phrases = {
+        {1, "ni hao mi nuo"},
+        {2, "mi nuo mi nuo"},
+        {3, "xiao mi nuo"},
+        {4, "mi nuo"},
     };
-    if (const auto err = speaker.init(spk_cfg); err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize MAX98357A for TTS: %s", esp_err_to_name(err));
-        vTaskDelete(nullptr);
-        return;
-    }
+    cfg.wake_word.det_threshold = 0.50f;
+    cfg.wake_word.vad_min_speech_ms = 160;
+    cfg.wake_word.vad_min_noise_ms = 650;
 
-    PcmStreamPlayer player;
-    // 32KB 环形缓冲（~680ms @ 24kHz PCM16），预缓冲 16KB（~340ms）后开播
-    if (const auto err = player.start(speaker, 32768, 16384); err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start PCM stream player: %s", esp_err_to_name(err));
-        vTaskDelete(nullptr);
-        return;
-    }
+    // 4. 流式 STT（小米 MiMo-V2.5-ASR 走 ChatCompletions；如换 Whisper 改为 AudioTranscriptions）
+    cfg.stt.base_url = std::string{Milo::Secrets::STT_BASE_URL};
+    cfg.stt.api_key = std::string{Milo::Secrets::STT_API_KEY};
+    cfg.stt.model = std::string{Milo::Secrets::STT_MODEL};
+    cfg.stt.api_mode = STT::ApiMode::ChatCompletions;
+    cfg.stt.timeout_ms = 30000;
+    cfg.stt_params.language = "zh";
 
-    TTS::Config tts_cfg;
-    tts_cfg.base_url = std::string{Milo::Secrets::TTS_BASE_URL};
-    tts_cfg.api_key = std::string{Milo::Secrets::TTS_API_KEY};
-    tts_cfg.model = std::string{Milo::Secrets::TTS_MODEL};
-    tts_cfg.api_mode = TTS::ApiMode::ChatCompletions;
-    tts_cfg.voice_prompt = std::string{Milo::TTS_VOICE_DESIGN_PROMPT};
-    tts_cfg.voice = std::string{Milo::Secrets::TTS_VOICE};
-    tts_cfg.audio_format = std::string{TTS::AudioFormat::PCM16};
-    tts_cfg.timeout_ms = 60000;
+    // 5. 流式 LLM（带米诺人格提示词与多轮上下文）
+    cfg.llm.base_url = std::string{Milo::Secrets::LLM_BASE_URL};
+    cfg.llm.api_key = std::string{Milo::Secrets::LLM_API_KEY};
+    cfg.llm.model = std::string{Milo::Secrets::LLM_MODEL};
+    cfg.llm.timeout_ms = 60000;
+    cfg.llm_params.temperature = 0.7f;
+    cfg.llm_params.max_tokens = 512;
+    cfg.system_prompt = std::string{Milo::SYSTEM_PROMPT};
 
-    TTS::Client tts_client{std::move(tts_cfg)};
+    // 6. 流式 TTS（并发接收 LLM 分句并流式推送至 PSRAM 播放缓冲）
+    cfg.tts.base_url = std::string{Milo::Secrets::TTS_BASE_URL};
+    cfg.tts.api_key = std::string{Milo::Secrets::TTS_API_KEY};
+    cfg.tts.model = std::string{Milo::Secrets::TTS_MODEL};
+    cfg.tts.api_mode = TTS::ApiMode::ChatCompletions;
+    cfg.tts.voice_prompt = std::string{Milo::TTS_VOICE_DESIGN_PROMPT};
+    cfg.tts.voice = std::string{Milo::Secrets::TTS_VOICE};
+    cfg.tts.audio_format = std::string{TTS::AudioFormat::PCM16};
+    cfg.tts.timeout_ms = 60000;
 
-    constexpr std::string_view TEST_TEXT =
-        "哥哥，你又找我什么事呀？先说好，太笨的问题我可是会笑话你的哦。";
+    // 7. 连续对话与流式播放缓冲参数
+    cfg.listen_timeout_ms = 6000;
+    cfg.follow_up_timeout_ms = 5000;
+    cfg.max_speech_ms = 12000;
+    cfg.min_speech_ms = 250;
+    cfg.max_history_turns = 6;
+    cfg.pcm_buffer_bytes = 65536;
+    cfg.pcm_prebuffer_bytes = 12288;
 
-    ESP_LOGI(TAG, "Starting TTS streaming request to %.*s (model=%.*s)...",
-             static_cast<int>(Milo::Secrets::TTS_BASE_URL.size()),
-             Milo::Secrets::TTS_BASE_URL.data(),
-             static_cast<int>(Milo::Secrets::TTS_MODEL.size()),
-             Milo::Secrets::TTS_MODEL.data());
-
-    size_t total_audio_bytes = 0;
-    size_t audio_chunk_count = 0;
-
-    const esp_err_t err = tts_client.synthesize_stream(
-        TEST_TEXT,
-        [&](const TTS::StreamEvent &event) -> bool {
-            switch (event.type) {
-            case TTS::StreamEventType::Audio:
-                ++audio_chunk_count;
-                total_audio_bytes += event.audio.size();
-                if (audio_chunk_count == 1U) {
-                    ESP_LOGI(TAG, "Received first TTS audio chunk (%u bytes), buffering...",
-                             static_cast<unsigned>(event.audio.size()));
-                }
-                return player.push(event.audio);
-
-            case TTS::StreamEventType::Transcript:
-                std::printf("[TTS] %.*s\n",
-                            static_cast<int>(event.transcript.size()),
-                            event.transcript.data());
-                std::fflush(stdout);
-                break;
-
-            case TTS::StreamEventType::Usage:
-                ESP_LOGI(TAG, "TTS usage: prompt=%d, completion=%d, total=%d",
-                         event.usage.prompt_tokens,
-                         event.usage.completion_tokens,
-                         event.usage.total_tokens);
-                break;
-
-            case TTS::StreamEventType::Done:
-                ESP_LOGI(TAG, "TTS stream done (%u chunks, %u audio bytes, finish_reason=%.*s)",
-                         static_cast<unsigned>(audio_chunk_count),
-                         static_cast<unsigned>(total_audio_bytes),
-                         static_cast<int>(event.finish_reason.size()),
-                         event.finish_reason.data());
-                break;
-
-            case TTS::StreamEventType::Error:
-                ESP_LOGE(TAG, "TTS stream error (http=%d): %.*s",
-                         event.http_status,
-                         static_cast<int>(event.error_message.size()),
-                         event.error_message.data());
-                break;
-            }
-            return true;
-        });
-
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "TTS synthesize_stream failed: %s", esp_err_to_name(err));
-        player.abort();
-    } else {
-        // 等待播放任务把缓冲池中剩余音频全部播完
-        player.finish_and_wait();
-    }
-
-    vTaskDelete(nullptr);
+    return cfg_ptr;
 }
 
 } // namespace
@@ -636,13 +203,17 @@ extern "C" void app_main()
     ESP_ERROR_CHECK(ret);
 
     if (wifi_connect_sta() != ESP_OK) {
-        ESP_LOGE(TAG, "Wi-Fi not connected, aborting test.");
+        ESP_LOGE(TAG, "Wi-Fi not connected, aborting startup.");
         return;
     }
 
-    // HTTPS + cJSON 需要较大栈空间，使用独立任务运行测试
-    // xTaskCreate(speaker_test_task, "speaker_test", 8192, nullptr, 5, nullptr);
-    // xTaskCreate(llm_test_task, "llm_test", 10240, nullptr, 5, nullptr);
-    // xTaskCreate(stt_test_task, "stt_test", 12288, nullptr, 5, nullptr);
-    xTaskCreate(tts_test_task, "tts_test", 12288, nullptr, 5, nullptr);
+    const auto cfg = build_assistant_config();
+    s_assistant = std::make_unique<VoiceAssistant::Assistant>();
+    if (const auto err = s_assistant->start(*cfg); err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start VoiceAssistant: %s", esp_err_to_name(err));
+        s_assistant.reset();
+        return;
+    }
+
+    ESP_LOGI(TAG, "Milo voice assistant is live! Say '你好米诺' / '米诺米诺' / '米诺' to wake.");
 }
