@@ -44,7 +44,7 @@ public:
 
     [[nodiscard]] esp_err_t start(BSP::Speaker &speaker,
                                   size_t buffer_bytes = 65536,
-                                  size_t prebuffer_bytes = 12288)
+                                  size_t prebuffer_bytes = 0)
     {
         stop(true);
 
@@ -79,7 +79,7 @@ public:
         }
 
         const BaseType_t ok = xTaskCreatePinnedToCore(
-            &PcmStreamPlayer::playback_task_entry, "pcm_play", 4096, this, 7, &task_, 1);
+            &PcmStreamPlayer::playback_task_entry, "pcm_play", 6144, this, 7, &task_, 1);
         if (ok != pdPASS) {
             vSemaphoreDelete(done_sem_);
             done_sem_ = nullptr;
@@ -121,20 +121,20 @@ private:
 
     void playback_loop()
     {
-        while (!aborted_.load(std::memory_order_acquire) &&
-               !finished_.load(std::memory_order_acquire) &&
-               xStreamBufferBytesAvailable(stream_buf_) < prebuffer_bytes_) {
-            vTaskDelay(pdMS_TO_TICKS(10));
+        if (prebuffer_bytes_ > 0) {
+            while (!aborted_.load(std::memory_order_acquire) &&
+                   !finished_.load(std::memory_order_acquire) &&
+                   xStreamBufferBytesAvailable(stream_buf_) < prebuffer_bytes_) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
         }
 
-        std::array<uint8_t, 1024> raw_chunk{};
-        std::array<int16_t, 513> pcm_chunk{};
         bool has_pending_byte = false;
         uint8_t pending_byte = 0;
 
         while (!aborted_.load(std::memory_order_acquire)) {
             const size_t received = xStreamBufferReceive(
-                stream_buf_, raw_chunk.data(), raw_chunk.size(), pdMS_TO_TICKS(40));
+                stream_buf_, raw_chunk_.data(), raw_chunk_.size(), pdMS_TO_TICKS(40));
             if (received == 0) {
                 if (finished_.load(std::memory_order_acquire)) {
                     break;
@@ -145,26 +145,26 @@ private:
             size_t idx = 0;
             size_t out_samples = 0;
             if (has_pending_byte) {
-                pcm_chunk[out_samples++] = static_cast<int16_t>(
+                pcm_chunk_[out_samples++] = static_cast<int16_t>(
                     static_cast<uint16_t>(pending_byte) |
-                    (static_cast<uint16_t>(raw_chunk[0]) << 8U));
+                    (static_cast<uint16_t>(raw_chunk_[0]) << 8U));
                 has_pending_byte = false;
                 idx = 1;
             }
 
             while (idx + 1U < received) {
-                pcm_chunk[out_samples++] = static_cast<int16_t>(
-                    static_cast<uint16_t>(raw_chunk[idx]) |
-                    (static_cast<uint16_t>(raw_chunk[idx + 1U]) << 8U));
+                pcm_chunk_[out_samples++] = static_cast<int16_t>(
+                    static_cast<uint16_t>(raw_chunk_[idx]) |
+                    (static_cast<uint16_t>(raw_chunk_[idx + 1U]) << 8U));
                 idx += 2U;
             }
             if (idx < received) {
-                pending_byte = raw_chunk[idx];
+                pending_byte = raw_chunk_[idx];
                 has_pending_byte = true;
             }
 
             if (out_samples > 0) {
-                if (!BSP::is_ok(speaker_->write_pcm(std::span{pcm_chunk.data(), out_samples}))) {
+                if (!BSP::is_ok(speaker_->write_pcm(std::span{pcm_chunk_.data(), out_samples}))) {
                     aborted_.store(true, std::memory_order_release);
                     break;
                 }
@@ -172,7 +172,7 @@ private:
         }
 
         if (!aborted_.load(std::memory_order_acquire)) {
-            (void)speaker_->play_silence(80);
+            (void)speaker_->play_silence(150);
         }
 
         xSemaphoreGive(done_sem_);
@@ -206,6 +206,8 @@ private:
     SemaphoreHandle_t done_sem_ = nullptr;
     TaskHandle_t task_ = nullptr;
     size_t prebuffer_bytes_ = 0;
+    std::array<uint8_t, 1024> raw_chunk_{};
+    std::array<int16_t, 513> pcm_chunk_{};
     std::atomic<bool> finished_{false};
     std::atomic<bool> aborted_{false};
 };
