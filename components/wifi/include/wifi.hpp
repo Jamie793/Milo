@@ -12,6 +12,8 @@ struct StaConfig {
     std::string_view ssid;
     std::string_view password;
     int max_retry = DEFAULT_MAX_RETRY;
+    bool disable_power_save = true; /**< Use WIFI_PS_NONE for lowest HTTPS/audio latency */
+    bool auto_reconnect = true;     /**< Keep reconnecting if AP drops after initial connect */
 };
 
 /**

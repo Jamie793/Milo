@@ -28,6 +28,8 @@ struct StaState {
     bool wifi_started = false;
     int retry_num = 0;
     int max_retry = DEFAULT_MAX_RETRY;
+    bool auto_reconnect = true;
+    std::atomic<bool> ever_connected{false};
     std::atomic<bool> connected{false};
 };
 
@@ -42,7 +44,13 @@ void event_handler([[maybe_unused]] void *arg,
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         g_state.connected.store(false, std::memory_order_release);
-        if (g_state.retry_num < g_state.max_retry) {
+        const bool keep_reconnecting =
+            g_state.auto_reconnect && g_state.ever_connected.load(std::memory_order_acquire);
+        if (keep_reconnecting) {
+            ++g_state.retry_num;
+            ESP_LOGW(TAG, "Wi-Fi lost, auto-reconnecting (attempt %d)...", g_state.retry_num);
+            esp_wifi_connect();
+        } else if (g_state.retry_num < g_state.max_retry) {
             ++g_state.retry_num;
             ESP_LOGW(TAG, "Wi-Fi disconnected, retrying (%d/%d)...",
                      g_state.retry_num, g_state.max_retry);
@@ -54,6 +62,7 @@ void event_handler([[maybe_unused]] void *arg,
         const auto *event = static_cast<const ip_event_got_ip_t *>(event_data);
         ESP_LOGI(TAG, "Wi-Fi connected, IP: " IPSTR, IP2STR(&event->ip_info.ip));
         g_state.retry_num = 0;
+        g_state.ever_connected.store(true, std::memory_order_release);
         g_state.connected.store(true, std::memory_order_release);
         if (g_state.event_group) {
             xEventGroupSetBits(g_state.event_group, CONNECTED_BIT);
@@ -74,6 +83,8 @@ esp_err_t connect_sta(const StaConfig &config)
 
     g_state.retry_num = 0;
     g_state.max_retry = config.max_retry;
+    g_state.auto_reconnect = config.auto_reconnect;
+    g_state.ever_connected.store(false, std::memory_order_release);
     g_state.connected.store(false, std::memory_order_release);
 
     g_state.event_group = xEventGroupCreate();
@@ -151,6 +162,14 @@ esp_err_t connect_sta(const StaConfig &config)
     }
     g_state.wifi_started = true;
 
+    if (config.disable_power_save) {
+        if (const auto err = esp_wifi_set_ps(WIFI_PS_NONE); err != ESP_OK) {
+            ESP_LOGW(TAG, "esp_wifi_set_ps(WIFI_PS_NONE) failed: %s", esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi power save disabled (WIFI_PS_NONE)");
+        }
+    }
+
     ESP_LOGI(TAG, "Connecting to Wi-Fi SSID: %.*s",
              static_cast<int>(config.ssid.size()), config.ssid.data());
     const EventBits_t bits = xEventGroupWaitBits(g_state.event_group,
@@ -201,6 +220,7 @@ void disconnect() noexcept
         g_state.event_group = nullptr;
     }
     g_state.retry_num = 0;
+    g_state.ever_connected.store(false, std::memory_order_release);
     g_state.connected.store(false, std::memory_order_release);
 }
 
