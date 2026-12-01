@@ -79,3 +79,6 @@ Desktop.ini
 
 # Local app config (copy from *.example)
 main/app_config.hpp
+
+# Local agent plans & working notes
+agents/
