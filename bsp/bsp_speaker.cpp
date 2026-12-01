@@ -19,7 +19,7 @@ constexpr size_t PCM_CHUNK_SAMPLES = 256;
 constexpr int32_t VOLUME_SCALE_SHIFT = 15;
 constexpr int32_t VOLUME_SCALE_ONE = 1 << VOLUME_SCALE_SHIFT;
 constexpr float TWO_PI = 6.28318530717958647692f;
-constexpr float TONE_PEAK_AMPLITUDE = 16000.0f;
+constexpr float TONE_PEAK_AMPLITUDE = 10000.0f;
 constexpr uint32_t TONE_FADE_MS = 10;
 
 [[nodiscard]] constexpr Status from_hal_status(HAL::Status status) noexcept
@@ -76,6 +76,7 @@ struct Speaker::Impl {
     HAL::GpioOutput sd_pin;
     bool muted = false;
     uint8_t volume = SPEAKER_DEFAULT_VOLUME;
+    float software_gain = SPEAKER_DEFAULT_GAIN;
 
     [[nodiscard]] Status set_amp_enabled(bool enabled) noexcept
     {
@@ -114,6 +115,7 @@ Status Speaker::init(const SpeakerConfig &config)
 
     impl_->config = config;
     impl_->volume = std::min(config.volume, SPEAKER_MAX_VOLUME);
+    impl_->software_gain = std::clamp(config.software_gain, 0.1f, SPEAKER_MAX_GAIN);
     impl_->muted = false;
 
     if (config.sd_pin != PIN_NONE) {
@@ -146,7 +148,7 @@ Status Speaker::init(const SpeakerConfig &config)
     }
 
     HAL::log_printf(HAL::LogLevel::Info, TAG,
-                    "Initialized MAX98357A on I2S%d (BCLK=IO%d, LRC=IO%d, DIN=IO%d, SD=%d, %luHz, %s, vol=%u%%)",
+                    "Initialized MAX98357A on I2S%d (BCLK=IO%d, LRC=IO%d, DIN=IO%d, SD=%d, %luHz, %s, vol=%u%%, gain=%.2fx)",
                     impl_->config.i2s_port,
                     impl_->config.bclk_pin,
                     impl_->config.ws_pin,
@@ -154,7 +156,8 @@ Status Speaker::init(const SpeakerConfig &config)
                     impl_->config.sd_pin,
                     static_cast<unsigned long>(impl_->config.sample_rate),
                     (impl_->config.channels == AudioChannels::Stereo) ? "stereo" : "mono",
-                    static_cast<unsigned>(impl_->volume));
+                    static_cast<unsigned>(impl_->volume),
+                    static_cast<double>(impl_->software_gain));
     return Status::Ok;
 }
 
@@ -238,7 +241,9 @@ Status Speaker::write_pcm(std::span<const int16_t> samples,
         return Status::Ok;
     }
 
-    const int32_t gain_q15 = impl_->muted ? 0 : volume_to_gain_q15(impl_->volume);
+    const int32_t base_gain_q15 = impl_->muted ? 0 : volume_to_gain_q15(impl_->volume);
+    const int32_t gain_q15 = static_cast<int32_t>(
+        std::lround(static_cast<float>(base_gain_q15) * impl_->software_gain));
 
     if (gain_q15 == VOLUME_SCALE_ONE) {
         const std::span<const uint8_t> raw_bytes{

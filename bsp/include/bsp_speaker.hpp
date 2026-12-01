@@ -16,6 +16,8 @@ inline constexpr uint32_t SPEAKER_DEFAULT_DMA_FRAME_NUM = 480;
 inline constexpr uint32_t SPEAKER_DEFAULT_WRITE_TIMEOUT_MS = 1000;
 inline constexpr uint8_t SPEAKER_DEFAULT_VOLUME = 70;
 inline constexpr uint8_t SPEAKER_MAX_VOLUME = 100;
+inline constexpr float SPEAKER_DEFAULT_GAIN = 1.0f;
+inline constexpr float SPEAKER_MAX_GAIN = 4.0f;
 
 enum class AudioChannels : uint8_t {
     Mono = 1,
@@ -37,6 +39,7 @@ struct SpeakerConfig {
     uint32_t dma_desc_num = SPEAKER_DEFAULT_DMA_DESC_NUM;
     uint32_t dma_frame_num = SPEAKER_DEFAULT_DMA_FRAME_NUM;
     uint8_t volume = SPEAKER_DEFAULT_VOLUME; /**< Software volume [0..100] */
+    float software_gain = SPEAKER_DEFAULT_GAIN; /**< Linear digital gain boost [0.1..4.0] */
 };
 
 /**
