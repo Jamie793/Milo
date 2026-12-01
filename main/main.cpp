@@ -27,6 +27,7 @@ std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
 
     // 2. 板级功放配置（24kHz 单声道，匹配 MiMo-V2.5-TTS pcm16 流式输出）
     cfg.speaker = BSP::default_speaker_config(TTS::DEFAULT_SAMPLE_RATE, 100);
+    cfg.speaker.software_gain = 1.8f;
 
     // 3. ESP-SR MultiNet7 自定义中文唤醒词 + VADNet1 端点检测
     cfg.wake_word.wake_phrases = {
@@ -37,7 +38,8 @@ std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
     };
     cfg.wake_word.det_threshold = 0.50f;
     cfg.wake_word.vad_min_speech_ms = 160;
-    cfg.wake_word.vad_min_noise_ms = 650;
+    cfg.wake_word.vad_min_noise_ms = 450;
+    cfg.wake_word.enable_ns = false;
 
     // 4. 流式 STT（小米 MiMo-V2.5-ASR 走 ChatCompletions；如换 Whisper 改为 AudioTranscriptions）
     cfg.stt.base_url = std::string{Milo::Secrets::STT_BASE_URL};
@@ -70,10 +72,11 @@ std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
     cfg.listen_timeout_ms = 6000;
     cfg.follow_up_timeout_ms = 5000;
     cfg.max_speech_ms = 12000;
-    cfg.min_speech_ms = 250;
+    cfg.min_speech_ms = 350;
+    cfg.vad_min_dbfs = -42.0f;
     cfg.max_history_turns = 6;
     cfg.pcm_buffer_bytes = 65536;
-    cfg.pcm_prebuffer_bytes = 12288;
+    cfg.pcm_prebuffer_bytes = 0;
 
     return cfg_ptr;
 }
@@ -92,6 +95,8 @@ extern "C" void app_main()
     const WiFi::StaConfig wifi_cfg{
         .ssid = Milo::Secrets::WIFI_SSID,
         .password = Milo::Secrets::WIFI_PASS,
+        .disable_power_save = true,
+        .auto_reconnect = true,
     };
     if (WiFi::connect_sta(wifi_cfg) != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi not connected, aborting startup.");

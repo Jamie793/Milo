@@ -163,6 +163,7 @@ struct Assistant::Impl {
     std::atomic<bool> mic_paused{false};
     std::atomic<bool> mic_paused_ack{false};
     std::atomic<bool> turn_aborted{false};
+    std::atomic<int64_t> turn_t0_ms{0};
 
     SemaphoreHandle_t turn_start_sem = nullptr;
     SemaphoreHandle_t turn_done_sem = nullptr;
@@ -310,7 +311,8 @@ struct Assistant::Impl {
     void resume_mic(bool flush_transient = true) noexcept
     {
         if (flush_transient) {
-            (void)mic.discard(80);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            (void)mic.discard(300);
             wake_engine.reset();
         }
         mic_paused.store(false, std::memory_order_release);
@@ -322,6 +324,12 @@ struct Assistant::Impl {
         (void)speaker.play_silence(25);
         (void)speaker.play_tone(1320, 105);
         (void)speaker.play_silence(40);
+    }
+
+    void play_ack_chime() noexcept
+    {
+        (void)speaker.play_tone(1046, 40);
+        (void)speaker.play_silence(20);
     }
 
     void play_standby_chime() noexcept
@@ -400,9 +408,16 @@ struct Assistant::Impl {
                         case TTS::StreamEventType::Audio:
                             if (first_chunk) {
                                 first_chunk = false;
-                                ESP_LOGD(TAG, "TTS[%u] first audio chunk (%u bytes)",
-                                         static_cast<unsigned>(sentences_spoken),
-                                         static_cast<unsigned>(event.audio.size()));
+                                if (sentences_spoken == 1U) {
+                                    const int64_t t0 = turn_t0_ms.load(std::memory_order_acquire);
+                                    ESP_LOGI(TAG, "TTS[1] first audio latency: %lld ms (%u bytes)",
+                                             static_cast<long long>(now_ms() - t0),
+                                             static_cast<unsigned>(event.audio.size()));
+                                } else {
+                                    ESP_LOGD(TAG, "TTS[%u] first audio chunk (%u bytes)",
+                                             static_cast<unsigned>(sentences_spoken),
+                                             static_cast<unsigned>(event.audio.size()));
+                                }
                             }
                             total_audio_bytes += event.audio.size();
                             return player.push(event.audio);
@@ -470,7 +485,7 @@ struct Assistant::Impl {
             }
 
             if (!speech_started) {
-                if (frame.vad_speech) {
+                if (frame.vad_speech && frame.volume_dbfs >= config.vad_min_dbfs) {
                     speech_started = true;
                     ESP_LOGI(TAG, "Speech detected (%.1f dBFS), capturing...",
                              static_cast<double>(frame.volume_dbfs));
@@ -514,11 +529,28 @@ struct Assistant::Impl {
             history.erase(history.begin() + static_cast<std::ptrdiff_t>(has_system),
                           history.begin() + static_cast<std::ptrdiff_t>(has_system + excess));
         }
+
+        if (config.max_history_bytes == 0) {
+            return;
+        }
+        auto dialogue_bytes = [&]() noexcept -> size_t {
+            size_t total = 0;
+            for (size_t i = has_system; i < history.size(); ++i) {
+                total += history[i].content.size();
+            }
+            return total;
+        };
+        while (history.size() > has_system + 2U && dialogue_bytes() > config.max_history_bytes) {
+            const size_t remove_count = std::min<size_t>(2U, history.size() - has_system);
+            history.erase(history.begin() + static_cast<std::ptrdiff_t>(has_system),
+                          history.begin() + static_cast<std::ptrdiff_t>(has_system + remove_count));
+        }
     }
 
     [[nodiscard]] bool process_turn(std::vector<int16_t> &pcm)
     {
         const int64_t turn_t0 = now_ms();
+        turn_t0_ms.store(turn_t0, std::memory_order_release);
 
         // 1. Streaming STT
         state.store(State::Transcribing, std::memory_order_release);
@@ -735,6 +767,7 @@ struct Assistant::Impl {
                 }
 
                 pause_mic();
+                play_ack_chime();
                 const bool turn_ok = process_turn(speech_pcm);
                 resume_mic(true);
 

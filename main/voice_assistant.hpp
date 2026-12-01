@@ -18,10 +18,12 @@ namespace VoiceAssistant {
 inline constexpr uint32_t DEFAULT_LISTEN_TIMEOUT_MS = 6000;
 inline constexpr uint32_t DEFAULT_FOLLOW_UP_TIMEOUT_MS = 5000;
 inline constexpr uint32_t DEFAULT_MAX_SPEECH_MS = 12000;
-inline constexpr uint32_t DEFAULT_MIN_SPEECH_MS = 250;
+inline constexpr uint32_t DEFAULT_MIN_SPEECH_MS = 350;
+inline constexpr float DEFAULT_VAD_MIN_DBFS = -42.0f;
 inline constexpr size_t DEFAULT_MAX_HISTORY_TURNS = 6;
+inline constexpr size_t DEFAULT_MAX_HISTORY_BYTES = 6144;
 inline constexpr size_t DEFAULT_PCM_BUFFER_BYTES = 65536;
-inline constexpr size_t DEFAULT_PCM_PREBUFFER_BYTES = 12288;
+inline constexpr size_t DEFAULT_PCM_PREBUFFER_BYTES = 0;
 
 /**
  * @brief High-level runtime state of the voice assistant closed loop.
@@ -56,7 +58,9 @@ struct Config {
     uint32_t follow_up_timeout_ms = DEFAULT_FOLLOW_UP_TIMEOUT_MS; /**< 0 disables continuous follow-up */
     uint32_t max_speech_ms = DEFAULT_MAX_SPEECH_MS;
     uint32_t min_speech_ms = DEFAULT_MIN_SPEECH_MS;
+    float vad_min_dbfs = DEFAULT_VAD_MIN_DBFS; /**< Minimum frame energy to trigger speech capture */
     size_t max_history_turns = DEFAULT_MAX_HISTORY_TURNS;
+    size_t max_history_bytes = DEFAULT_MAX_HISTORY_BYTES; /**< 0 disables byte-based history cap */
 
     size_t pcm_buffer_bytes = DEFAULT_PCM_BUFFER_BYTES;
     size_t pcm_prebuffer_bytes = DEFAULT_PCM_PREBUFFER_BYTES;
