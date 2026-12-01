@@ -23,6 +23,9 @@ constexpr const char *TAG = "stt";
 constexpr size_t ERR_BODY_MAX_SIZE = 4096;
 constexpr size_t UPLOAD_CHUNK_SIZE = 4096;
 constexpr size_t READ_CHUNK_SIZE = 1024;
+constexpr int KEEP_ALIVE_IDLE_SEC = 15;
+constexpr int KEEP_ALIVE_INTERVAL_SEC = 5;
+constexpr int KEEP_ALIVE_COUNT = 3;
 
 struct HttpClientDeleter {
     void operator()(esp_http_client_handle_t h) const noexcept
@@ -64,20 +67,78 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
     return ResponseFormat::JSON;
 }
 
-[[nodiscard]] esp_err_t setup_http_client(const Config &cfg,
-                                          const std::string &url,
-                                          std::string_view content_type_header,
-                                          bool is_stream,
-                                          std::string_view response_format,
-                                          HttpClientPtr &out_http)
+} // namespace
+
+namespace Detail {
+
+struct HttpSession {
+    HttpClientPtr http;
+    std::string url;
+    int timeout_ms = 0;
+    int rx_buffer_size = 0;
+    int tx_buffer_size = 0;
+    bool skip_cert_common_name_check = false;
+    std::string cert_pem;
+    bool has_live_conn = false;
+
+    void close_transport() noexcept
+    {
+        if (http) {
+            esp_http_client_close(http.get());
+        }
+        has_live_conn = false;
+    }
+
+    void reset() noexcept
+    {
+        http.reset();
+        url.clear();
+        has_live_conn = false;
+    }
+};
+
+} // namespace Detail
+
+namespace {
+
+[[nodiscard]] esp_err_t ensure_http_session(const Config &cfg,
+                                            const std::string &url,
+                                            std::unique_ptr<Detail::HttpSession> &session)
 {
+    const int timeout_ms = (cfg.timeout_ms > 0) ? cfg.timeout_ms : DEFAULT_TIMEOUT_MS;
+    const int rx_buf = (cfg.rx_buffer_size > 0) ? cfg.rx_buffer_size : DEFAULT_RX_BUFFER_SIZE;
+    const int tx_buf = (cfg.tx_buffer_size > 0) ? cfg.tx_buffer_size : DEFAULT_TX_BUFFER_SIZE;
+
+    if (!session) {
+        session = std::make_unique<Detail::HttpSession>();
+    }
+
+    const bool config_matches =
+        session->http &&
+        session->url == url &&
+        session->timeout_ms == timeout_ms &&
+        session->rx_buffer_size == rx_buf &&
+        session->tx_buffer_size == tx_buf &&
+        session->skip_cert_common_name_check == cfg.skip_cert_common_name_check &&
+        session->cert_pem == cfg.cert_pem;
+
+    if (config_matches) {
+        return ESP_OK;
+    }
+
+    session->reset();
+
     esp_http_client_config_t http_cfg{};
     http_cfg.url = url.c_str();
     http_cfg.method = HTTP_METHOD_POST;
-    http_cfg.timeout_ms = (cfg.timeout_ms > 0) ? cfg.timeout_ms : DEFAULT_TIMEOUT_MS;
-    http_cfg.buffer_size = (cfg.rx_buffer_size > 0) ? cfg.rx_buffer_size : DEFAULT_RX_BUFFER_SIZE;
-    http_cfg.buffer_size_tx = (cfg.tx_buffer_size > 0) ? cfg.tx_buffer_size : DEFAULT_TX_BUFFER_SIZE;
+    http_cfg.timeout_ms = timeout_ms;
+    http_cfg.buffer_size = rx_buf;
+    http_cfg.buffer_size_tx = tx_buf;
     http_cfg.skip_cert_common_name_check = cfg.skip_cert_common_name_check;
+    http_cfg.keep_alive_enable = true;
+    http_cfg.keep_alive_idle = KEEP_ALIVE_IDLE_SEC;
+    http_cfg.keep_alive_interval = KEEP_ALIVE_INTERVAL_SEC;
+    http_cfg.keep_alive_count = KEEP_ALIVE_COUNT;
 
     if (is_https_url(url)) {
         if (!cfg.cert_pem.empty()) {
@@ -97,18 +158,45 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
         return ESP_ERR_NO_MEM;
     }
 
+    session->http = std::move(http);
+    session->url = url;
+    session->timeout_ms = timeout_ms;
+    session->rx_buffer_size = rx_buf;
+    session->tx_buffer_size = tx_buf;
+    session->skip_cert_common_name_check = cfg.skip_cert_common_name_check;
+    session->cert_pem = cfg.cert_pem;
+    session->has_live_conn = false;
+    return ESP_OK;
+}
+
+[[nodiscard]] esp_err_t prepare_http_request(const Config &cfg,
+                                             Detail::HttpSession &session,
+                                             std::string_view content_type_header,
+                                             bool is_stream,
+                                             std::string_view response_format)
+{
+    esp_http_client_handle_t http = session.http.get();
+
+    if (const auto err = esp_http_client_set_method(http, HTTP_METHOD_POST); err != ESP_OK) {
+        return err;
+    }
+    if (const auto err = esp_http_client_set_header(http, "Connection", "keep-alive");
+        err != ESP_OK) {
+        return err;
+    }
+
     const std::string content_type{content_type_header};
-    if (const auto err = esp_http_client_set_header(http.get(), "Content-Type", content_type.c_str());
+    if (const auto err = esp_http_client_set_header(http, "Content-Type", content_type.c_str());
         err != ESP_OK) {
         return err;
     }
 
     if (is_stream) {
-        if (const auto err = esp_http_client_set_header(http.get(), "Accept", "text/event-stream");
+        if (const auto err = esp_http_client_set_header(http, "Accept", "text/event-stream");
             err != ESP_OK) {
             return err;
         }
-        if (const auto err = esp_http_client_set_header(http.get(), "Cache-Control", "no-cache");
+        if (const auto err = esp_http_client_set_header(http, "Cache-Control", "no-cache");
             err != ESP_OK) {
             return err;
         }
@@ -118,31 +206,33 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
                               response_format == ResponseFormat::VTT)
                                  ? "text/plain"
                                  : "application/json";
-        if (const auto err = esp_http_client_set_header(http.get(), "Accept", accept);
+        if (const auto err = esp_http_client_set_header(http, "Accept", accept);
             err != ESP_OK) {
             return err;
         }
+        (void)esp_http_client_delete_header(http, "Cache-Control");
     }
 
     if (!cfg.api_key.empty()) {
         const std::string auth = "Bearer " + cfg.api_key;
-        if (const auto err = esp_http_client_set_header(http.get(), "Authorization", auth.c_str());
+        if (const auto err = esp_http_client_set_header(http, "Authorization", auth.c_str());
             err != ESP_OK) {
             return err;
         }
+    } else {
+        (void)esp_http_client_delete_header(http, "Authorization");
     }
 
     for (const auto &[key, value] : cfg.extra_headers) {
         if (key.empty()) {
             return ESP_ERR_INVALID_ARG;
         }
-        if (const auto err = esp_http_client_set_header(http.get(), key.c_str(), value.c_str());
+        if (const auto err = esp_http_client_set_header(http, key.c_str(), value.c_str());
             err != ESP_OK) {
             return err;
         }
     }
 
-    out_http = std::move(http);
     return ESP_OK;
 }
 
@@ -341,8 +431,26 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
     return ESP_OK;
 }
 
+template <typename SendFn>
+[[nodiscard]] esp_err_t send_with_keepalive_retry(Detail::HttpSession &session, SendFn &&send_fn)
+{
+    const bool reused = session.has_live_conn;
+    esp_err_t err = send_fn(session.http.get());
+    if (err != ESP_OK && reused) {
+        ESP_LOGW(TAG, "Keep-alive connection closed by peer (%s), reconnecting...",
+                 esp_err_to_name(err));
+        session.close_transport();
+        err = send_fn(session.http.get());
+    }
+    if (err != ESP_OK) {
+        session.close_transport();
+    }
+    return err;
+}
+
 [[nodiscard]] esp_err_t perform_transcribe(const Config &cfg,
                                            const std::optional<Params> &default_params,
+                                           std::unique_ptr<Detail::HttpSession> &session,
                                            std::span<const uint8_t> wav_header,
                                            const AudioData &audio,
                                            const std::optional<Params> &params,
@@ -363,7 +471,11 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
             ? ResponseFormat::JSON
             : resolve_response_format(default_params, params);
 
-    HttpClientPtr http;
+    if (const auto err = ensure_http_session(cfg, url, session); err != ESP_OK) {
+        out_response.error_message = esp_err_to_name(err);
+        return err;
+    }
+
     esp_err_t send_err = ESP_OK;
 
     if (cfg.api_mode == ApiMode::ChatCompletions) {
@@ -373,11 +485,13 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
             err != ESP_OK) {
             return err;
         }
-        if (const auto err = setup_http_client(cfg, url, "application/json", false, response_format, http);
+        if (const auto err = prepare_http_request(cfg, *session, "application/json", false, response_format);
             err != ESP_OK) {
             return err;
         }
-        send_err = send_chat_audio_request(http.get(), envelope, wav_header, audio.data);
+        send_err = send_with_keepalive_retry(*session, [&](esp_http_client_handle_t http) {
+            return send_chat_audio_request(http, envelope, wav_header, audio.data);
+        });
     } else {
         Detail::MultipartEnvelope envelope;
         if (const auto err = Detail::build_multipart_envelope(
@@ -386,11 +500,13 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
             return err;
         }
         const std::string content_type = "multipart/form-data; boundary=" + envelope.boundary;
-        if (const auto err = setup_http_client(cfg, url, content_type, false, response_format, http);
+        if (const auto err = prepare_http_request(cfg, *session, content_type, false, response_format);
             err != ESP_OK) {
             return err;
         }
-        send_err = send_multipart_request(http.get(), envelope, wav_header, audio.data);
+        send_err = send_with_keepalive_retry(*session, [&](esp_http_client_handle_t http) {
+            return send_multipart_request(http, envelope, wav_header, audio.data);
+        });
     }
 
     if (send_err != ESP_OK) {
@@ -398,7 +514,8 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
         return send_err;
     }
 
-    const int status_code = esp_http_client_get_status_code(http.get());
+    esp_http_client_handle_t http = session->http.get();
+    const int status_code = esp_http_client_get_status_code(http);
     out_response.http_status = status_code;
 
     const bool is_2xx = (status_code >= 200 && status_code < 300);
@@ -408,10 +525,17 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
 
     std::string body_buf;
     bool body_truncated = false;
-    if (const auto err = read_response_body(http.get(), body_max, body_buf, body_truncated);
+    if (const auto err = read_response_body(http, body_max, body_buf, body_truncated);
         err != ESP_OK) {
+        session->close_transport();
         out_response.error_message = esp_err_to_name(err);
         return err;
+    }
+
+    if (esp_http_client_is_complete_data_received(http)) {
+        session->has_live_conn = true;
+    } else {
+        session->close_transport();
     }
 
     if (!is_2xx) {
@@ -436,6 +560,7 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
 
 [[nodiscard]] esp_err_t perform_transcribe_stream(const Config &cfg,
                                                   const std::optional<Params> &default_params,
+                                                  std::unique_ptr<Detail::HttpSession> &session,
                                                   std::span<const uint8_t> wav_header,
                                                   const AudioData &audio,
                                                   const std::optional<Params> &params,
@@ -455,7 +580,10 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
             ? ResponseFormat::JSON
             : resolve_response_format(default_params, params);
 
-    HttpClientPtr http;
+    if (const auto err = ensure_http_session(cfg, url, session); err != ESP_OK) {
+        return err;
+    }
+
     Detail::SseParser sse{cfg.max_sse_line_size, callback};
     esp_err_t send_err = ESP_OK;
 
@@ -466,11 +594,13 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
             err != ESP_OK) {
             return err;
         }
-        if (const auto err = setup_http_client(cfg, url, "application/json", true, response_format, http);
+        if (const auto err = prepare_http_request(cfg, *session, "application/json", true, response_format);
             err != ESP_OK) {
             return err;
         }
-        send_err = send_chat_audio_request(http.get(), envelope, wav_header, audio.data);
+        send_err = send_with_keepalive_retry(*session, [&](esp_http_client_handle_t http) {
+            return send_chat_audio_request(http, envelope, wav_header, audio.data);
+        });
     } else {
         Detail::MultipartEnvelope envelope;
         if (const auto err = Detail::build_multipart_envelope(
@@ -479,11 +609,13 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
             return err;
         }
         const std::string content_type = "multipart/form-data; boundary=" + envelope.boundary;
-        if (const auto err = setup_http_client(cfg, url, content_type, true, response_format, http);
+        if (const auto err = prepare_http_request(cfg, *session, content_type, true, response_format);
             err != ESP_OK) {
             return err;
         }
-        send_err = send_multipart_request(http.get(), envelope, wav_header, audio.data);
+        send_err = send_with_keepalive_retry(*session, [&](esp_http_client_handle_t http) {
+            return send_multipart_request(http, envelope, wav_header, audio.data);
+        });
     }
 
     if (send_err != ESP_OK) {
@@ -498,15 +630,21 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
         return send_err;
     }
 
-    const int status_code = esp_http_client_get_status_code(http.get());
+    esp_http_client_handle_t http = session->http.get();
+    const int status_code = esp_http_client_get_status_code(http);
     sse.set_http_status(status_code);
 
     if (status_code < 200 || status_code >= 300) {
         std::string err_body;
         bool truncated = false;
-        if (const auto err = read_response_body(http.get(), ERR_BODY_MAX_SIZE, err_body, truncated);
+        if (const auto err = read_response_body(http, ERR_BODY_MAX_SIZE, err_body, truncated);
             err != ESP_OK) {
+            session->close_transport();
             ESP_LOGW(TAG, "Failed to read STT error response body: %s", esp_err_to_name(err));
+        } else if (esp_http_client_is_complete_data_received(http)) {
+            session->has_live_conn = true;
+        } else {
+            session->close_transport();
         }
         const std::string err_msg = Detail::extract_error_message(err_body);
         ESP_LOGE(TAG, "STT API HTTP %d: %s", status_code, err_msg.c_str());
@@ -521,9 +659,11 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
     }
 
     std::array<char, READ_CHUNK_SIZE> buf{};
+    bool read_eof = false;
     while (true) {
-        const int n = esp_http_client_read(http.get(), buf.data(), static_cast<int>(buf.size()));
+        const int n = esp_http_client_read(http, buf.data(), static_cast<int>(buf.size()));
         if (n < 0) {
+            session->close_transport();
             const char *err_name = esp_err_to_name(ESP_FAIL);
             ESP_LOGE(TAG, "HTTP stream read failed (status=%d)", status_code);
             callback(StreamEvent{
@@ -536,12 +676,19 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
             return ESP_FAIL;
         }
         if (n == 0) {
+            read_eof = true;
             break;
         }
 
         if (!sse.feed(std::string_view{buf.data(), static_cast<size_t>(n)})) {
             break;
         }
+    }
+
+    if (read_eof && esp_http_client_is_complete_data_received(http)) {
+        session->has_live_conn = true;
+    } else {
+        session->close_transport();
     }
 
     if (sse.aborted()) {
@@ -558,11 +705,30 @@ using HttpClientPtr = std::unique_ptr<esp_http_client, HttpClientDeleter>;
 
 } // namespace
 
+Client::Client() = default;
 Client::Client(Config config) : config_(std::move(config)) {}
+Client::~Client() = default;
+Client::Client(Client &&) noexcept = default;
+Client &Client::operator=(Client &&) noexcept = default;
 
-void Client::set_config(Config config) { config_ = std::move(config); }
+void Client::close_connection() noexcept
+{
+    if (session_) {
+        session_->reset();
+    }
+}
 
-void Client::set_base_url(std::string base_url) { config_.base_url = std::move(base_url); }
+void Client::set_config(Config config)
+{
+    config_ = std::move(config);
+    close_connection();
+}
+
+void Client::set_base_url(std::string base_url)
+{
+    config_.base_url = std::move(base_url);
+    close_connection();
+}
 
 void Client::set_api_key(std::string api_key) { config_.api_key = std::move(api_key); }
 
@@ -581,7 +747,7 @@ esp_err_t Client::transcribe(const AudioData &audio,
                              Response &out_response,
                              const std::optional<Params> &params) const
 {
-    return perform_transcribe(config_, default_params_, {}, audio, params, out_response);
+    return perform_transcribe(config_, default_params_, session_, {}, audio, params, out_response);
 }
 
 esp_err_t Client::transcribe_pcm(std::span<const uint8_t> pcm_data,
@@ -605,7 +771,8 @@ esp_err_t Client::transcribe_pcm(std::span<const uint8_t> pcm_data,
         .filename = std::string{DEFAULT_FILENAME},
         .content_type = std::string{DEFAULT_CONTENT_TYPE},
     };
-    return perform_transcribe(config_, default_params_, wav_header, audio, params, out_response);
+    return perform_transcribe(
+        config_, default_params_, session_, wav_header, audio, params, out_response);
 }
 
 esp_err_t Client::transcribe_pcm(std::span<const int16_t> pcm_samples,
@@ -630,7 +797,7 @@ esp_err_t Client::transcribe_stream(const AudioData &audio,
                                     const StreamCallback &callback,
                                     const std::optional<Params> &params) const
 {
-    return perform_transcribe_stream(config_, default_params_, {}, audio, params, callback);
+    return perform_transcribe_stream(config_, default_params_, session_, {}, audio, params, callback);
 }
 
 esp_err_t Client::transcribe_pcm_stream(std::span<const uint8_t> pcm_data,
@@ -653,7 +820,8 @@ esp_err_t Client::transcribe_pcm_stream(std::span<const uint8_t> pcm_data,
         .filename = std::string{DEFAULT_FILENAME},
         .content_type = std::string{DEFAULT_CONTENT_TYPE},
     };
-    return perform_transcribe_stream(config_, default_params_, wav_header, audio, params, callback);
+    return perform_transcribe_stream(
+        config_, default_params_, session_, wav_header, audio, params, callback);
 }
 
 esp_err_t Client::transcribe_pcm_stream(std::span<const int16_t> pcm_samples,

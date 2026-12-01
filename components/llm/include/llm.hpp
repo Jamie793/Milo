@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,6 +16,10 @@
 #include "esp_err.h"
 
 namespace LLM {
+
+namespace Detail {
+struct HttpSession;
+} // namespace Detail
 
 inline constexpr std::string_view DEFAULT_ENDPOINT_PATH = "/chat/completions";
 inline constexpr int DEFAULT_TIMEOUT_MS = 30000;
@@ -190,14 +195,14 @@ struct Response {
  */
 class Client {
 public:
-    Client() = default;
+    Client();
     explicit Client(Config config);
-    ~Client() = default;
+    ~Client();
 
-    Client(const Client &) = default;
-    Client &operator=(const Client &) = default;
-    Client(Client &&) noexcept = default;
-    Client &operator=(Client &&) noexcept = default;
+    Client(const Client &) = delete;
+    Client &operator=(const Client &) = delete;
+    Client(Client &&) noexcept;
+    Client &operator=(Client &&) noexcept;
 
     void set_config(Config config);
     [[nodiscard]] const Config &config() const noexcept { return config_; }
@@ -207,6 +212,11 @@ public:
     void set_model(std::string model);
     void set_default_params(Params params);
     void clear_default_params() noexcept;
+
+    /**
+     * @brief Close any cached keep-alive HTTP/TLS connection.
+     */
+    void close_connection() noexcept;
 
     /**
      * @brief Perform a streaming chat completion request (SSE, forces "stream": true).
@@ -238,6 +248,7 @@ public:
 private:
     Config config_;
     std::optional<Params> default_params_;
+    mutable std::unique_ptr<Detail::HttpSession> session_;
 };
 
 } // namespace LLM

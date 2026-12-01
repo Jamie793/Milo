@@ -41,6 +41,8 @@ public:
     void finish();
 
     [[nodiscard]] bool aborted() const noexcept { return aborted_; }
+    [[nodiscard]] bool done() const noexcept { return done_emitted_; }
+    [[nodiscard]] bool has_finish_reason() const noexcept { return !finish_reason_.empty(); }
     [[nodiscard]] bool has_error() const noexcept { return has_error_; }
     [[nodiscard]] bool has_usage() const noexcept { return has_usage_; }
     [[nodiscard]] const Usage &usage() const noexcept { return usage_; }

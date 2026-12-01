@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,6 +16,10 @@
 #include "esp_err.h"
 
 namespace TTS {
+
+namespace Detail {
+struct HttpSession;
+} // namespace Detail
 
 inline constexpr std::string_view DEFAULT_CHAT_ENDPOINT_PATH = "/chat/completions";
 inline constexpr std::string_view DEFAULT_SPEECH_ENDPOINT_PATH = "/audio/speech";
@@ -176,15 +181,20 @@ using StreamCallback = std::function<bool(const StreamEvent &event)>;
 class Client {
 public:
     explicit Client(Config config);
-    ~Client() = default;
+    ~Client();
 
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
-    Client(Client &&) noexcept = default;
-    Client &operator=(Client &&) noexcept = default;
+    Client(Client &&) noexcept;
+    Client &operator=(Client &&) noexcept;
 
     [[nodiscard]] const Config &config() const noexcept { return config_; }
     [[nodiscard]] Config &config() noexcept { return config_; }
+
+    /**
+     * @brief Close any cached keep-alive HTTP/TLS connection.
+     */
+    void close_connection() noexcept;
 
     /**
      * @brief Synthesize speech with streaming audio delivery (recommended for ESP32).
@@ -212,6 +222,7 @@ public:
 
 private:
     Config config_;
+    mutable std::unique_ptr<Detail::HttpSession> session_;
 };
 
 } // namespace TTS
