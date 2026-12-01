@@ -5,8 +5,8 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 
+#include "app_config.hpp"
 #include "bsp.hpp"
-#include "secrets.hpp"
 #include "system_prompt.hpp"
 #include "voice_assistant.hpp"
 #include "wifi.hpp"
@@ -42,29 +42,29 @@ std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
     cfg.wake_word.enable_ns = false;
 
     // 4. 流式 STT（小米 MiMo-V2.5-ASR 走 ChatCompletions；如换 Whisper 改为 AudioTranscriptions）
-    cfg.stt.base_url = std::string{Milo::Secrets::STT_BASE_URL};
-    cfg.stt.api_key = std::string{Milo::Secrets::STT_API_KEY};
-    cfg.stt.model = std::string{Milo::Secrets::STT_MODEL};
+    cfg.stt.base_url = std::string{Milo::AppConfig::STT_BASE_URL};
+    cfg.stt.api_key = std::string{Milo::AppConfig::STT_API_KEY};
+    cfg.stt.model = std::string{Milo::AppConfig::STT_MODEL};
     cfg.stt.api_mode = STT::ApiMode::ChatCompletions;
     cfg.stt.timeout_ms = 30000;
     cfg.stt_params.language = "zh";
 
     // 5. 流式 LLM（带米诺人格提示词与多轮上下文）
-    cfg.llm.base_url = std::string{Milo::Secrets::LLM_BASE_URL};
-    cfg.llm.api_key = std::string{Milo::Secrets::LLM_API_KEY};
-    cfg.llm.model = std::string{Milo::Secrets::LLM_MODEL};
+    cfg.llm.base_url = std::string{Milo::AppConfig::LLM_BASE_URL};
+    cfg.llm.api_key = std::string{Milo::AppConfig::LLM_API_KEY};
+    cfg.llm.model = std::string{Milo::AppConfig::LLM_MODEL};
     cfg.llm.timeout_ms = 60000;
     cfg.llm_params.temperature = 0.7f;
     cfg.llm_params.max_tokens = 512;
     cfg.system_prompt = std::string{Milo::SYSTEM_PROMPT};
 
     // 6. 流式 TTS（并发接收 LLM 分句并流式推送至 PSRAM 播放缓冲）
-    cfg.tts.base_url = std::string{Milo::Secrets::TTS_BASE_URL};
-    cfg.tts.api_key = std::string{Milo::Secrets::TTS_API_KEY};
-    cfg.tts.model = std::string{Milo::Secrets::TTS_MODEL};
+    cfg.tts.base_url = std::string{Milo::AppConfig::TTS_BASE_URL};
+    cfg.tts.api_key = std::string{Milo::AppConfig::TTS_API_KEY};
+    cfg.tts.model = std::string{Milo::AppConfig::TTS_MODEL};
     cfg.tts.api_mode = TTS::ApiMode::ChatCompletions;
     cfg.tts.voice_prompt = std::string{Milo::TTS_VOICE_DESIGN_PROMPT};
-    cfg.tts.voice = std::string{Milo::Secrets::TTS_VOICE};
+    cfg.tts.voice = std::string{Milo::AppConfig::TTS_VOICE};
     cfg.tts.audio_format = std::string{TTS::AudioFormat::PCM16};
     cfg.tts.timeout_ms = 60000;
 
@@ -93,8 +93,8 @@ extern "C" void app_main()
     ESP_ERROR_CHECK(ret);
 
     const WiFi::StaConfig wifi_cfg{
-        .ssid = Milo::Secrets::WIFI_SSID,
-        .password = Milo::Secrets::WIFI_PASS,
+        .ssid = Milo::AppConfig::WIFI_SSID,
+        .password = Milo::AppConfig::WIFI_PASS,
         .disable_power_save = true,
         .auto_reconnect = true,
     };

@@ -2,7 +2,7 @@
 
 #include <string_view>
 
-namespace Milo::Secrets {
+namespace Milo::AppConfig {
 
 inline constexpr std::string_view WIFI_SSID = "YOUR_WIFI_SSID";
 inline constexpr std::string_view WIFI_PASS = "YOUR_WIFI_PASSWORD";
@@ -20,4 +20,4 @@ inline constexpr std::string_view TTS_API_KEY = "YOUR_TTS_API_KEY";
 inline constexpr std::string_view TTS_MODEL = "mimo-v2.5-tts-voicedesign";
 inline constexpr std::string_view TTS_VOICE = ""; // 留空用于 voicedesign；切到 mimo-v2.5-tts 时可填 "苏打"/"冰糖"/"Chloe" 等
 
-} // namespace Milo::Secrets
+} // namespace Milo::AppConfig
