@@ -85,20 +85,35 @@ esp_err_t Engine::init(const Config &config)
         return ESP_ERR_NO_MEM;
     }
 
+    // 关闭回声消除（AEC），当前为单麦且无参考播放通道输入
     afe_cfg->aec_init = false;
+    // 关闭语音增强（SE），单麦场景无需麦克风阵列处理
     afe_cfg->se_init = false;
+    // 关闭 WakeNet 内置唤醒词引擎（后续由 MultiNet 自定义唤醒词接管）
     afe_cfg->wakenet_init = false;
-    afe_cfg->ns_init = true;
+    // 是否启用噪声抑制（NS）
+    afe_cfg->ns_init = config.enable_ns;
+    // 启用语音活动检测（VAD）
     afe_cfg->vad_init = true;
+    // 设置 VAD 检测模式为 VAD_MODE_2
     afe_cfg->vad_mode = VAD_MODE_2;
+    // 设置判定为有效语音的最小持续时长（ms）
     afe_cfg->vad_min_speech_ms = config.vad_min_speech_ms;
+    // 设置判定语音结束的最小静音/噪声持续时长（ms）
     afe_cfg->vad_min_noise_ms = config.vad_min_noise_ms;
+    // 设置首帧语音前的缓存延迟时长（ms），用于保留说话起始音频
     afe_cfg->vad_delay_ms = config.vad_delay_ms;
+    // 启用自动增益控制（AGC）
     afe_cfg->agc_init = true;
+    // 设置 AGC 模式为 WebRTC AGC
     afe_cfg->agc_mode = AFE_AGC_MODE_WEBRTC;
+    // 设置 AFE 内存分配策略为优先使用 PSRAM
     afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+    // 设置 AFE 内部处理任务绑定的 CPU 核心
     afe_cfg->afe_perferred_core = config.afe_core;
+    // 设置 AFE 内部处理任务的 FreeRTOS 优先级
     afe_cfg->afe_perferred_priority = config.afe_priority;
+    // 设置 AFE 内部环形缓冲区大小（可缓存的音频帧数）
     afe_cfg->afe_ringbuf_size = 50;
 
     const esp_afe_sr_iface_t *afe = esp_afe_handle_from_config(afe_cfg.get());

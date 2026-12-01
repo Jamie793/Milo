@@ -42,6 +42,7 @@ struct Config {
     int vad_min_speech_ms = DEFAULT_VAD_MIN_SPEECH_MS;
     int vad_min_noise_ms = DEFAULT_VAD_MIN_NOISE_MS;
     int vad_delay_ms = DEFAULT_VAD_DELAY_MS;
+    bool enable_ns = false; /**< WebRTC NS is off by default per ESP-SR speech recognition guidance */
     int afe_core = 1;
     int afe_priority = 5;
 };
