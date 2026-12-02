@@ -20,9 +20,14 @@ class MockMiloDevice:
         self.volume = 80
         self.start_time = time.monotonic()
 
-    def handle_tool(self, name: str, args: dict) -> tuple[bool, dict, str]:
+    def handle_tool(self, name: str, args: object) -> tuple[bool, dict, str]:
+        if not isinstance(args, dict):
+            return False, {}, "invalid arguments object"
         if name == "set_volume":
-            level = int(args.get("level", self.volume))
+            try:
+                level = round(float(args.get("level", self.volume)))
+            except (TypeError, ValueError):
+                return False, {}, "invalid numeric field 'level'"
             self.volume = max(0, min(100, level))
             print(f"\n[HW] set_volume -> {self.volume}%")
             return True, {"volume": self.volume}, ""
@@ -54,56 +59,75 @@ class MockMiloDevice:
                 return
 
             done_event = asyncio.Event()
+            current_turn_id = ""
+            disconnected = False
 
             async def recv_loop() -> None:
-                async for raw in ws:
-                    frame = json.loads(raw)
-                    ftype = frame.get("type")
-                    if ftype == "delta":
-                        print(frame.get("text", ""), end="", flush=True)
-                    elif ftype == "done":
-                        print("\n[Done]")
-                        done_event.set()
-                    elif ftype == "status":
-                        print(
-                            f"\n[Status] state={frame.get('state')} tool={frame.get('tool')}"
-                        )
-                    elif ftype == "tool_call":
-                        ok, result, err = self.handle_tool(
-                            frame.get("name", ""), frame.get("args", {})
-                        )
-                        reply = {
-                            "type": "tool_result",
-                            "call_id": frame.get("call_id", ""),
-                            "ok": ok,
-                            "result": result,
-                            "error": err,
-                        }
-                        await ws.send(json.dumps(reply, ensure_ascii=False))
-                    elif ftype == "speak":
-                        print(f"\n[Proactive Speak] {frame.get('text', '')}")
-                    elif ftype == "error":
-                        print(f"\n[Error] {frame.get('message', '')}")
-                        done_event.set()
+                nonlocal disconnected
+                try:
+                    async for raw in ws:
+                        frame = json.loads(raw)
+                        ftype = frame.get("type")
+                        frame_turn = frame.get("turn_id", "")
+                        if ftype == "delta":
+                            if not frame_turn or frame_turn == current_turn_id:
+                                print(frame.get("text", ""), end="", flush=True)
+                        elif ftype == "done":
+                            if not frame_turn or frame_turn == current_turn_id:
+                                print("\n[Done]")
+                                done_event.set()
+                        elif ftype == "status":
+                            if not frame_turn or frame_turn == current_turn_id:
+                                print(
+                                    f"\n[Status] state={frame.get('state')} tool={frame.get('tool')}"
+                                )
+                        elif ftype == "tool_call":
+                            ok, result, err = self.handle_tool(
+                                str(frame.get("name", "")), frame.get("args", {})
+                            )
+                            reply = {
+                                "type": "tool_result",
+                                "call_id": frame.get("call_id", ""),
+                                "ok": ok,
+                                "result": result,
+                                "error": err,
+                            }
+                            await ws.send(json.dumps(reply, ensure_ascii=False))
+                        elif ftype == "speak":
+                            print(f"\n[Proactive Speak] {frame.get('text', '')}")
+                        elif ftype == "error":
+                            if not frame_turn or frame_turn == current_turn_id:
+                                print(f"\n[Error] {frame.get('message', '')}")
+                                done_event.set()
+                except websockets.exceptions.ConnectionClosed as exc:
+                    print(f"\n[Disconnected] {exc}")
+                finally:
+                    disconnected = True
+                    done_event.set()
 
             recv_task = asyncio.create_task(recv_loop())
             loop = asyncio.get_running_loop()
 
             try:
                 print("输入对话内容并回车（输入 quit 退出）：")
-                while True:
-                    text = await loop.run_in_executor(None, input, "\nYou> ")
+                while not disconnected:
+                    try:
+                        text = await loop.run_in_executor(None, input, "\nYou> ")
+                    except (EOFError, KeyboardInterrupt):
+                        break
+                    if disconnected:
+                        break
                     text = text.strip()
                     if not text:
                         continue
                     if text.lower() in ("quit", "exit"):
                         break
                     done_event.clear()
-                    turn_id = f"t_{uuid.uuid4().hex[:8]}"
+                    current_turn_id = f"t_{uuid.uuid4().hex[:8]}"
                     print("Milo> ", end="", flush=True)
                     await ws.send(
                         json.dumps(
-                            {"type": "chat", "turn_id": turn_id, "text": text},
+                            {"type": "chat", "turn_id": current_turn_id, "text": text},
                             ensure_ascii=False,
                         )
                     )
