@@ -24,7 +24,7 @@ inline constexpr std::string_view TTS_VOICE = ""; // 留空用于 voicedesign；
 inline constexpr bool USE_ASTRBOT_BACKEND = false;
 
 inline constexpr std::string_view ASTRBOT_WS_URL = "ws://192.168.1.10:8765";
-inline constexpr std::string_view ASTRBOT_DEVICE_ID = "10001";
+inline constexpr std::string_view ASTRBOT_DEVICE_ID = "Milo_1000";
 inline constexpr std::string_view ASTRBOT_TOKEN = "change-me-milo-token";
 inline constexpr bool ASTRBOT_BOOT_TEXT_TEST = false; // 开机跳过 STT 自动发文本联调测试
 
