@@ -1,6 +1,7 @@
 #include "voice_assistant.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -183,10 +184,10 @@ struct Assistant::Impl {
     std::atomic<State> state{State::Stopped};
     std::atomic<bool> running{false};
     std::atomic<bool> mic_paused{false};
-    std::atomic<bool> mic_paused_ack{false};
     std::atomic<bool> turn_aborted{false};
     std::atomic<int64_t> turn_t0_ms{0};
 
+    SemaphoreHandle_t mic_mutex = nullptr;
     SemaphoreHandle_t turn_start_sem = nullptr;
     SemaphoreHandle_t turn_done_sem = nullptr;
     SemaphoreHandle_t feed_done_sem = nullptr;
@@ -259,19 +260,20 @@ struct Assistant::Impl {
             }
         }
 
+        mic_mutex = xSemaphoreCreateMutex();
         turn_start_sem = xSemaphoreCreateBinary();
         turn_done_sem = xSemaphoreCreateBinary();
         feed_done_sem = xSemaphoreCreateBinary();
         tts_exit_sem = xSemaphoreCreateBinary();
         main_done_sem = xSemaphoreCreateBinary();
-        if (!turn_start_sem || !turn_done_sem || !feed_done_sem || !tts_exit_sem || !main_done_sem) {
+        if (!mic_mutex || !turn_start_sem || !turn_done_sem || !feed_done_sem || !tts_exit_sem ||
+            !main_done_sem) {
             stop();
             return ESP_ERR_NO_MEM;
         }
 
         running.store(true, std::memory_order_release);
         mic_paused.store(false, std::memory_order_release);
-        mic_paused_ack.store(false, std::memory_order_release);
         turn_aborted.store(false, std::memory_order_release);
         state.store(State::IdleListening, std::memory_order_release);
 
@@ -282,7 +284,7 @@ struct Assistant::Impl {
         }
 
         if (xTaskCreatePinnedToCore(
-                &Impl::mic_feed_entry, "mic_feed", 4096, this, 6, &mic_feed_task, 1) != pdPASS) {
+                &Impl::mic_feed_entry, "mic_feed", 6144, this, 6, &mic_feed_task, 1) != pdPASS) {
             stop();
             return ESP_ERR_NO_MEM;
         }
@@ -301,13 +303,18 @@ struct Assistant::Impl {
     {
         running.store(false, std::memory_order_release);
         turn_aborted.store(true, std::memory_order_release);
-        sentence_queue.close();
         player.abort();
 
-        if (turn_start_sem) {
-            xSemaphoreGive(turn_start_sem);
+        // Interrupt any active AstrBot chat_stream() before waiting for main_task
+        if (astrbot_client) {
+            astrbot_client->stop();
         }
 
+        // Unblock tts_worker if main_task is already waiting on turn_done_sem
+        sentence_queue.close();
+
+        // Wait for upstream producers (main_task, mic_feed_task) first so main_task
+        // cannot start a new TTS turn after tts_worker_task has exited.
         if (main_task && main_done_sem) {
             xSemaphoreTake(main_done_sem, portMAX_DELAY);
             main_task = nullptr;
@@ -315,6 +322,11 @@ struct Assistant::Impl {
         if (mic_feed_task && feed_done_sem) {
             xSemaphoreTake(feed_done_sem, portMAX_DELAY);
             mic_feed_task = nullptr;
+        }
+
+        // Now wake and join downstream tts_worker_task
+        if (turn_start_sem) {
+            xSemaphoreGive(turn_start_sem);
         }
         if (tts_worker_task && tts_exit_sem) {
             xSemaphoreTake(tts_exit_sem, portMAX_DELAY);
@@ -327,6 +339,7 @@ struct Assistant::Impl {
                 s = nullptr;
             }
         };
+        delete_sem(mic_mutex);
         delete_sem(turn_start_sem);
         delete_sem(turn_done_sem);
         delete_sem(feed_done_sem);
@@ -334,10 +347,7 @@ struct Assistant::Impl {
         delete_sem(main_done_sem);
         delete_sem(speak_mutex);
 
-        if (astrbot_client) {
-            astrbot_client->stop();
-            astrbot_client.reset();
-        }
+        astrbot_client.reset();
         speak_queue.clear();
         text_input_queue.clear();
 
@@ -385,12 +395,12 @@ struct Assistant::Impl {
                 speaker.set_volume(clamped);
                 ESP_LOGI(TAG, "[Tool] set_volume -> %u%%", static_cast<unsigned>(clamped));
 
-                char buf[48]{};
-                std::snprintf(buf, sizeof(buf), "{\"volume\":%u}",
+                std::array<char, 48> buf{};
+                std::snprintf(buf.data(), buf.size(), "{\"volume\":%u}",
                               static_cast<unsigned>(speaker.volume()));
                 return AstrBot::ToolResult{
                     .ok = true,
-                    .result_json = buf,
+                    .result_json = buf.data(),
                     .error = {},
                 };
             });
@@ -407,9 +417,9 @@ struct Assistant::Impl {
                 const size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
                 const int64_t uptime_sec = now_ms() / 1000;
 
-                char buf[192]{};
-                std::snprintf(buf,
-                              sizeof(buf),
+                std::array<char, 192> buf{};
+                std::snprintf(buf.data(),
+                              buf.size(),
                               "{\"volume\":%u,\"wifi_rssi\":%d,\"free_heap_bytes\":%u,"
                               "\"free_psram_bytes\":%u,\"uptime_sec\":%lld}",
                               static_cast<unsigned>(speaker.volume()),
@@ -417,10 +427,10 @@ struct Assistant::Impl {
                               static_cast<unsigned>(free_heap),
                               static_cast<unsigned>(free_psram),
                               static_cast<long long>(uptime_sec));
-                ESP_LOGI(TAG, "[Tool] get_device_status -> %s", buf);
+                ESP_LOGI(TAG, "[Tool] get_device_status -> %s", buf.data());
                 return AstrBot::ToolResult{
                     .ok = true,
-                    .result_json = buf,
+                    .result_json = buf.data(),
                     .error = {},
                 };
             });
@@ -489,7 +499,7 @@ struct Assistant::Impl {
 
     void speak_proactive(std::string_view text)
     {
-        if (text.empty()) {
+        if (text.empty() || !running.load(std::memory_order_acquire)) {
             return;
         }
         ESP_LOGI(TAG, "[Proactive Speak] %.*s", static_cast<int>(text.size()), text.data());
@@ -521,9 +531,9 @@ struct Assistant::Impl {
     void pause_mic() noexcept
     {
         mic_paused.store(true, std::memory_order_release);
-        while (running.load(std::memory_order_acquire) &&
-               !mic_paused_ack.load(std::memory_order_acquire)) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+        if (mic_mutex) {
+            xSemaphoreTake(mic_mutex, portMAX_DELAY);
+            xSemaphoreGive(mic_mutex);
         }
     }
 
@@ -570,20 +580,26 @@ struct Assistant::Impl {
 
         while (running.load(std::memory_order_acquire)) {
             if (mic_paused.load(std::memory_order_acquire)) {
-                mic_paused_ack.store(true, std::memory_order_release);
                 vTaskDelay(pdMS_TO_TICKS(15));
                 continue;
             }
-            mic_paused_ack.store(false, std::memory_order_release);
 
-            size_t samples_read = 0;
-            if (const auto status = mic.read_pcm(pcm_buf, &samples_read, 200);
-                BSP::is_ok(status) && samples_read == chunk) {
-                wake_engine.feed(pcm_buf);
+            if (mic_mutex) {
+                xSemaphoreTake(mic_mutex, portMAX_DELAY);
+            }
+            if (!mic_paused.load(std::memory_order_acquire) &&
+                running.load(std::memory_order_acquire)) {
+                size_t samples_read = 0;
+                if (const auto status = mic.read_pcm(pcm_buf, &samples_read, 200);
+                    BSP::is_ok(status) && samples_read == chunk) {
+                    wake_engine.feed(pcm_buf);
+                }
+            }
+            if (mic_mutex) {
+                xSemaphoreGive(mic_mutex);
             }
         }
 
-        mic_paused_ack.store(true, std::memory_order_release);
         xSemaphoreGive(feed_done_sem);
         vTaskDelete(nullptr);
     }
@@ -616,6 +632,7 @@ struct Assistant::Impl {
                          static_cast<unsigned>(sentences_spoken), sentence.c_str());
 
                 bool first_chunk = true;
+                size_t sentence_audio_bytes = 0;
                 const esp_err_t err = tts_client->synthesize_stream(
                     sentence,
                     [&](const TTS::StreamEvent &event) -> bool {
@@ -638,6 +655,7 @@ struct Assistant::Impl {
                                              static_cast<unsigned>(event.audio.size()));
                                 }
                             }
+                            sentence_audio_bytes += event.audio.size();
                             total_audio_bytes += event.audio.size();
                             return player.push(event.audio);
 
@@ -657,6 +675,15 @@ struct Assistant::Impl {
                         return true;
                     },
                     config.tts_params);
+
+                // Keep PCM16 sample alignment even if a sentence stream aborted on an odd byte
+                if ((sentence_audio_bytes & 1U) != 0U &&
+                    !turn_aborted.load(std::memory_order_acquire) &&
+                    running.load(std::memory_order_acquire)) {
+                    constexpr std::array<uint8_t, 1> ZERO_PAD{0};
+                    (void)player.push(ZERO_PAD);
+                    ++total_audio_bytes;
+                }
 
                 if (err != ESP_OK) {
                     ESP_LOGW(TAG, "TTS[%u] synthesize_stream failed: %s",
@@ -688,14 +715,16 @@ struct Assistant::Impl {
         const size_t min_samples =
             (static_cast<size_t>(WakeWord::SAMPLE_RATE) * config.min_speech_ms) / 1000U;
 
-        out_pcm.reserve(std::min<size_t>(max_samples, WakeWord::SAMPLE_RATE * 6U));
-
         bool speech_started = false;
         const int64_t start_time = now_ms();
         WakeWord::FetchFrame frame{};
 
         while (running.load(std::memory_order_acquire)) {
+            const int64_t fetch_t0 = now_ms();
             if (!wake_engine.fetch(frame, 100)) {
+                if ((now_ms() - fetch_t0) < 5) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
                 if (!speech_started &&
                     (now_ms() - start_time) >= static_cast<int64_t>(wait_timeout_ms)) {
                     break;
@@ -706,6 +735,7 @@ struct Assistant::Impl {
             if (!speech_started) {
                 if (frame.vad_speech && frame.volume_dbfs >= config.vad_min_dbfs) {
                     speech_started = true;
+                    out_pcm.reserve(std::min<size_t>(max_samples, WakeWord::SAMPLE_RATE * 6U));
                     ESP_LOGI(TAG, "Speech detected (%.1f dBFS), capturing...",
                              static_cast<double>(frame.volume_dbfs));
                     if (!frame.vad_cache.empty()) {
@@ -837,6 +867,9 @@ struct Assistant::Impl {
 
     [[nodiscard]] bool process_text_turn(std::string_view user_text, int64_t turn_t0)
     {
+        if (!running.load(std::memory_order_acquire)) {
+            return false;
+        }
         // 2. Streaming Backend (LLM/AstrBot) -> Streaming SentenceSplitter -> Concurrent Streaming TTS -> I2S
         state.store(State::ThinkingAndSpeaking, std::memory_order_release);
         turn_aborted.store(false, std::memory_order_release);
@@ -1019,7 +1052,11 @@ struct Assistant::Impl {
                     state.store(State::IdleListening, std::memory_order_release);
                     continue;
                 }
+                const int64_t fetch_t0 = now_ms();
                 if (!wake_engine.fetch(frame, 100)) {
+                    if ((now_ms() - fetch_t0) < 5) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                    }
                     continue;
                 }
                 if (const auto det = wake_engine.detect_wake_word(frame.pcm); det) {

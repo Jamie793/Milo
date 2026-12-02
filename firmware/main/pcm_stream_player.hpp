@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include "bsp.hpp"
@@ -28,6 +29,16 @@ struct HeapCapsDeleter {
 };
 using PsramBufferPtr = std::unique_ptr<uint8_t, HeapCapsDeleter>;
 
+struct InternalStreamStructDeleter {
+    void operator()(StaticStreamBuffer_t *ptr) const noexcept
+    {
+        if (ptr) {
+            heap_caps_free(ptr);
+        }
+    }
+};
+using InternalStreamStructPtr = std::unique_ptr<StaticStreamBuffer_t, InternalStreamStructDeleter>;
+
 /**
  * @brief PSRAM-backed FreeRTOS StreamBuffer PCM16 player for jitter-free streaming TTS playback.
  *
@@ -48,6 +59,10 @@ public:
     {
         stop(true);
 
+        if (buffer_bytes < 64U) {
+            return ESP_ERR_INVALID_ARG;
+        }
+
         speaker_ = &speaker;
         prebuffer_bytes_ = std::min(prebuffer_bytes, buffer_bytes / 2U);
         finished_.store(false, std::memory_order_release);
@@ -64,8 +79,18 @@ public:
         }
         storage_.reset(raw_buf);
 
-        stream_buf_ = xStreamBufferCreateStatic(buffer_bytes, 1, storage_.get(), &stream_struct_);
+        auto *raw_struct = static_cast<StaticStreamBuffer_t *>(
+            heap_caps_malloc(sizeof(StaticStreamBuffer_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        if (!raw_struct) {
+            storage_.reset();
+            return ESP_ERR_NO_MEM;
+        }
+        stream_struct_.reset(raw_struct);
+
+        stream_buf_ =
+            xStreamBufferCreateStatic(buffer_bytes, 1, storage_.get(), stream_struct_.get());
         if (!stream_buf_) {
+            stream_struct_.reset();
             storage_.reset();
             return ESP_ERR_NO_MEM;
         }
@@ -74,6 +99,7 @@ public:
         if (!done_sem_) {
             vStreamBufferDelete(stream_buf_);
             stream_buf_ = nullptr;
+            stream_struct_.reset();
             storage_.reset();
             return ESP_ERR_NO_MEM;
         }
@@ -85,6 +111,7 @@ public:
             done_sem_ = nullptr;
             vStreamBufferDelete(stream_buf_);
             stream_buf_ = nullptr;
+            stream_struct_.reset();
             storage_.reset();
             return ESP_ERR_NO_MEM;
         }
@@ -129,8 +156,7 @@ private:
             }
         }
 
-        bool has_pending_byte = false;
-        uint8_t pending_byte = 0;
+        std::optional<uint8_t> pending_byte;
 
         while (!aborted_.load(std::memory_order_acquire)) {
             const size_t received = xStreamBufferReceive(
@@ -144,11 +170,11 @@ private:
 
             size_t idx = 0;
             size_t out_samples = 0;
-            if (has_pending_byte) {
+            if (pending_byte) {
                 pcm_chunk_[out_samples++] = static_cast<int16_t>(
-                    static_cast<uint16_t>(pending_byte) |
+                    static_cast<uint16_t>(*pending_byte) |
                     (static_cast<uint16_t>(raw_chunk_[0]) << 8U));
-                has_pending_byte = false;
+                pending_byte.reset();
                 idx = 1;
             }
 
@@ -160,7 +186,6 @@ private:
             }
             if (idx < received) {
                 pending_byte = raw_chunk_[idx];
-                has_pending_byte = true;
             }
 
             if (out_samples > 0) {
@@ -195,13 +220,14 @@ private:
         done_sem_ = nullptr;
         vStreamBufferDelete(stream_buf_);
         stream_buf_ = nullptr;
+        stream_struct_.reset();
         storage_.reset();
         speaker_ = nullptr;
     }
 
     BSP::Speaker *speaker_ = nullptr;
     PsramBufferPtr storage_;
-    StaticStreamBuffer_t stream_struct_{};
+    InternalStreamStructPtr stream_struct_;
     StreamBufferHandle_t stream_buf_ = nullptr;
     SemaphoreHandle_t done_sem_ = nullptr;
     TaskHandle_t task_ = nullptr;

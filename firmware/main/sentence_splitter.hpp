@@ -119,8 +119,12 @@ private:
             }
         }
         // Treat ASCII '.' as strong delimiter only when not inside a decimal number like 3.14
+        // If '.' is at the very end of the buffer right after a digit, wait for the next chunk.
         if (tail.starts_with(".")) {
             const bool prev_digit = (pos > 0) && std::isdigit(static_cast<unsigned char>(s[pos - 1]));
+            if (prev_digit && pos + 1 >= s.size()) {
+                return 0;
+            }
             const bool next_digit =
                 (pos + 1 < s.size()) && std::isdigit(static_cast<unsigned char>(s[pos + 1]));
             if (!prev_digit || !next_digit) {
@@ -137,17 +141,46 @@ private:
         return 0;
     }
 
+    [[nodiscard]] static size_t utf8_char_len(unsigned char lead) noexcept
+    {
+        if ((lead & 0x80U) == 0x00U) {
+            return 1U;
+        }
+        if ((lead & 0xE0U) == 0xC0U) {
+            return 2U;
+        }
+        if ((lead & 0xF0U) == 0xE0U) {
+            return 3U;
+        }
+        if ((lead & 0xF8U) == 0xF0U) {
+            return 4U;
+        }
+        return 1U;
+    }
+
     [[nodiscard]] static size_t find_utf8_safe_cut(std::string_view s, size_t max_bytes) noexcept
     {
-        if (s.size() <= max_bytes) {
-            return s.size();
+        size_t cut = std::min(s.size(), max_bytes);
+        if (cut == 0) {
+            return 0;
         }
-        size_t cut = max_bytes;
-        // Back up to UTF-8 codepoint boundary (avoid cutting mid-character)
-        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U) {
-            --cut;
+        // If cutting inside s, back up past any UTF-8 continuation bytes
+        if (cut < s.size()) {
+            while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U) {
+                --cut;
+            }
+        } else {
+            // Even when cut == s.size(), ensure the trailing codepoint is complete
+            size_t last_lead = cut - 1U;
+            while (last_lead > 0 && (static_cast<unsigned char>(s[last_lead]) & 0xC0U) == 0x80U) {
+                --last_lead;
+            }
+            const size_t expected = utf8_char_len(static_cast<unsigned char>(s[last_lead]));
+            if (last_lead + expected > cut) {
+                cut = last_lead;
+            }
         }
-        return (cut > 0) ? cut : max_bytes;
+        return (cut > 0) ? cut : std::min(s.size(), max_bytes);
     }
 
     void extract_ready_sentences(const EmitCallback &on_sentence)
