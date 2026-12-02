@@ -54,10 +54,10 @@ using JsonStringPtr = std::unique_ptr<char, CJsonStringDeleter>;
     return {};
 }
 
-void add_string_sv(cJSON *obj, const char *key, std::string_view sv)
+[[nodiscard]] bool add_string_sv(cJSON *obj, const char *key, std::string_view sv)
 {
     const std::string tmp{sv};
-    cJSON_AddStringToObject(obj, key, tmp.c_str());
+    return cJSON_AddStringToObject(obj, key, tmp.c_str()) != nullptr;
 }
 
 } // namespace
@@ -70,15 +70,22 @@ std::string build_auth_frame(std::string_view device_id,
     if (!root) {
         return {};
     }
-    cJSON_AddStringToObject(root.get(), "type", "auth");
-    add_string_sv(root.get(), "device_id", device_id);
-    add_string_sv(root.get(), "token", token);
+    if (!cJSON_AddStringToObject(root.get(), "type", "auth") ||
+        !add_string_sv(root.get(), "device_id", device_id) ||
+        !add_string_sv(root.get(), "token", token)) {
+        return {};
+    }
 
     cJSON *caps = cJSON_AddArrayToObject(root.get(), "capabilities");
-    if (caps) {
-        for (const auto &cap : capabilities) {
-            cJSON_AddItemToArray(caps, cJSON_CreateString(cap.c_str()));
+    if (!caps) {
+        return {};
+    }
+    for (const auto &cap : capabilities) {
+        JsonPtr item{cJSON_CreateString(cap.c_str())};
+        if (!item || !cJSON_AddItemToArray(caps, item.get())) {
+            return {};
         }
+        (void)item.release();
     }
     return dump_json(root.get());
 }
@@ -89,9 +96,11 @@ std::string build_chat_frame(std::string_view turn_id, std::string_view text)
     if (!root) {
         return {};
     }
-    cJSON_AddStringToObject(root.get(), "type", "chat");
-    add_string_sv(root.get(), "turn_id", turn_id);
-    add_string_sv(root.get(), "text", text);
+    if (!cJSON_AddStringToObject(root.get(), "type", "chat") ||
+        !add_string_sv(root.get(), "turn_id", turn_id) ||
+        !add_string_sv(root.get(), "text", text)) {
+        return {};
+    }
     return dump_json(root.get());
 }
 
@@ -101,8 +110,10 @@ std::string build_cancel_frame(std::string_view turn_id)
     if (!root) {
         return {};
     }
-    cJSON_AddStringToObject(root.get(), "type", "cancel");
-    add_string_sv(root.get(), "turn_id", turn_id);
+    if (!cJSON_AddStringToObject(root.get(), "type", "cancel") ||
+        !add_string_sv(root.get(), "turn_id", turn_id)) {
+        return {};
+    }
     return dump_json(root.get());
 }
 
@@ -112,22 +123,28 @@ std::string build_tool_result_frame(std::string_view call_id, const ToolResult &
     if (!root) {
         return {};
     }
-    cJSON_AddStringToObject(root.get(), "type", "tool_result");
-    add_string_sv(root.get(), "call_id", call_id);
-    cJSON_AddBoolToObject(root.get(), "ok", result.ok);
+    if (!cJSON_AddStringToObject(root.get(), "type", "tool_result") ||
+        !add_string_sv(root.get(), "call_id", call_id) ||
+        !cJSON_AddBoolToObject(root.get(), "ok", result.ok)) {
+        return {};
+    }
 
-    cJSON *parsed_result = nullptr;
+    JsonPtr parsed_result;
     if (!result.result_json.empty()) {
-        parsed_result =
-            cJSON_ParseWithLength(result.result_json.data(), result.result_json.size());
+        parsed_result.reset(
+            cJSON_ParseWithLength(result.result_json.data(), result.result_json.size()));
     }
-    if (parsed_result) {
-        cJSON_AddItemToObject(root.get(), "result", parsed_result);
-    } else {
-        cJSON_AddItemToObject(root.get(), "result", cJSON_CreateObject());
+    if (!parsed_result) {
+        parsed_result.reset(cJSON_CreateObject());
     }
+    if (!parsed_result || !cJSON_AddItemToObject(root.get(), "result", parsed_result.get())) {
+        return {};
+    }
+    (void)parsed_result.release();
 
-    add_string_sv(root.get(), "error", result.error);
+    if (!add_string_sv(root.get(), "error", result.error)) {
+        return {};
+    }
     return dump_json(root.get());
 }
 

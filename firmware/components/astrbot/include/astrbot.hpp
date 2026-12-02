@@ -17,6 +17,7 @@ inline constexpr int DEFAULT_RECONNECT_TIMEOUT_MS = 5000;
 inline constexpr int DEFAULT_PING_INTERVAL_SEC = 20;
 inline constexpr size_t DEFAULT_MAX_FRAME_SIZE = 32 * 1024;
 inline constexpr int DEFAULT_WS_BUFFER_SIZE = 4096;
+inline constexpr int DEFAULT_WS_TASK_STACK = 8192;
 
 /**
  * @brief Client configuration for connecting to an AstrBot Milo WebSocket adapter.
@@ -30,6 +31,7 @@ struct Config {
     int reconnect_timeout_ms = DEFAULT_RECONNECT_TIMEOUT_MS;
     int ping_interval_sec = DEFAULT_PING_INTERVAL_SEC;
     int ws_buffer_size = DEFAULT_WS_BUFFER_SIZE;
+    int ws_task_stack = DEFAULT_WS_TASK_STACK;
     size_t max_frame_size = DEFAULT_MAX_FRAME_SIZE;
 
     std::optional<std::string> ca_cert_pem; /**< Optional CA cert for wss:// */
