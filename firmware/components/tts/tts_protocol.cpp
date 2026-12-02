@@ -24,7 +24,12 @@ struct JsonDeleter {
 using JsonPtr = std::unique_ptr<cJSON, JsonDeleter>;
 
 struct CStringDeleter {
-    void operator()(char *ptr) const noexcept { std::free(ptr); }
+    void operator()(char *ptr) const noexcept
+    {
+        if (ptr) {
+            cJSON_free(ptr);
+        }
+    }
 };
 using CStringPtr = std::unique_ptr<char, CStringDeleter>;
 
@@ -54,10 +59,13 @@ using CStringPtr = std::unique_ptr<char, CStringDeleter>;
         cJSON_Delete(item);
         return false;
     }
-    if (cJSON_HasObjectItem(root, key)) {
-        return cJSON_ReplaceItemInObjectCaseSensitive(root, key, item);
+    const bool ok = cJSON_HasObjectItem(root, key)
+                        ? cJSON_ReplaceItemInObjectCaseSensitive(root, key, item)
+                        : cJSON_AddItemToObject(root, key, item);
+    if (!ok) {
+        cJSON_Delete(item);
     }
-    return cJSON_AddItemToObject(root, key, item);
+    return ok;
 }
 
 [[nodiscard]] cJSON *param_value_to_json(const ParamValue &val)
@@ -195,17 +203,27 @@ std::string build_endpoint_url(std::string_view base_url,
     while (!url.empty() && url.back() == '/') {
         url.pop_back();
     }
+    if (url.empty()) {
+        return {};
+    }
 
-    const std::string_view path = !endpoint_path.empty()
+    std::string_view path = !endpoint_path.empty()
         ? endpoint_path
         : (api_mode == ApiMode::AudioSpeech ? DEFAULT_SPEECH_ENDPOINT_PATH
                                             : DEFAULT_CHAT_ENDPOINT_PATH);
 
     if (!path.empty()) {
+        std::string normalized;
         if (path.front() != '/') {
-            url.push_back('/');
+            normalized.push_back('/');
         }
-        url.append(path);
+        normalized.append(path);
+        while (normalized.size() > 1U && normalized.back() == '/') {
+            normalized.pop_back();
+        }
+        if (!std::string_view{url}.ends_with(normalized)) {
+            url.append(normalized);
+        }
     }
     return url;
 }
@@ -252,30 +270,26 @@ esp_err_t build_chat_request_body(const Config &config,
 
     // MiMo-V2.5-TTS-VoiceDesign: user role carries natural-language voice description
     if (!voice_prompt.empty()) {
-        cJSON *user_msg = cJSON_CreateObject();
-        if (!user_msg) {
+        JsonPtr user_msg{cJSON_CreateObject()};
+        if (!user_msg ||
+            !cJSON_AddStringToObject(user_msg.get(), "role", "user") ||
+            !cJSON_AddStringToObject(user_msg.get(), "content", std::string{voice_prompt}.c_str()) ||
+            !cJSON_AddItemToArray(messages, user_msg.get())) {
             return ESP_ERR_NO_MEM;
         }
-        if (!cJSON_AddStringToObject(user_msg, "role", "user") ||
-            !cJSON_AddStringToObject(user_msg, "content", std::string{voice_prompt}.c_str())) {
-            cJSON_Delete(user_msg);
-            return ESP_ERR_NO_MEM;
-        }
-        cJSON_AddItemToArray(messages, user_msg);
+        (void)user_msg.release();
     }
 
     // Target text to synthesize goes into assistant role
     if (!text.empty()) {
-        cJSON *asst_msg = cJSON_CreateObject();
-        if (!asst_msg) {
+        JsonPtr asst_msg{cJSON_CreateObject()};
+        if (!asst_msg ||
+            !cJSON_AddStringToObject(asst_msg.get(), "role", "assistant") ||
+            !cJSON_AddStringToObject(asst_msg.get(), "content", std::string{text}.c_str()) ||
+            !cJSON_AddItemToArray(messages, asst_msg.get())) {
             return ESP_ERR_NO_MEM;
         }
-        if (!cJSON_AddStringToObject(asst_msg, "role", "assistant") ||
-            !cJSON_AddStringToObject(asst_msg, "content", std::string{text}.c_str())) {
-            cJSON_Delete(asst_msg);
-            return ESP_ERR_NO_MEM;
-        }
-        cJSON_AddItemToArray(messages, asst_msg);
+        (void)asst_msg.release();
     }
 
     cJSON *audio_obj = cJSON_AddObjectToObject(root.get(), "audio");
@@ -597,10 +611,17 @@ bool SseParser::feed(std::string_view chunk)
             if (!line_buf_.empty() && line_buf_.back() == '\r') {
                 line_buf_.pop_back();
             }
+            const bool is_sse_meta =
+                line_buf_.empty() ||
+                line_buf_.front() == ':' ||
+                line_buf_.starts_with("data:") ||
+                line_buf_.starts_with("event:") ||
+                line_buf_.starts_with("id:") ||
+                line_buf_.starts_with("retry:");
             const bool keep_going = process_line(line_buf_);
             line_buf_.clear();
-            if (saw_any_sse_data_) {
-                // Each SSE data line is an independent JSON frame
+            if (saw_any_sse_data_ || is_sse_meta) {
+                // Each SSE line is independent; reset inline JSON lexer state
                 in_string_ = false;
                 string_escape_ = false;
                 brace_depth_ = 0;
@@ -820,7 +841,8 @@ bool SseParser::process_line(std::string_view line)
         return keep_going;
     }
 
-    if (line.front() == ':') {
+    if (line.front() == ':' || line.starts_with("event:") ||
+        line.starts_with("id:") || line.starts_with("retry:")) {
         return true;
     }
 
@@ -828,6 +850,17 @@ bool SseParser::process_line(std::string_view line)
         std::string_view value = line.substr(5U);
         if (!value.empty() && value.front() == ' ') {
             value.remove_prefix(1U);
+        }
+        const size_t extra = event_data_.empty() ? value.size() : (value.size() + 1U);
+        if (event_data_.size() + extra > max_line_size_) {
+            saw_error_ = true;
+            error_message_ = "SSE event data exceeds max_sse_line_size";
+            StreamEvent ev{};
+            ev.type = StreamEventType::Error;
+            ev.error_message = error_message_;
+            ev.http_status = http_status_;
+            (void)emit_event(ev);
+            return false;
         }
         if (!event_data_.empty()) {
             event_data_.push_back('\n');

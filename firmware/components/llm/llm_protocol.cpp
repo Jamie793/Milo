@@ -22,7 +22,12 @@ struct JsonDeleter {
 using JsonPtr = std::unique_ptr<cJSON, JsonDeleter>;
 
 struct CStringDeleter {
-    void operator()(char *ptr) const noexcept { std::free(ptr); }
+    void operator()(char *ptr) const noexcept
+    {
+        if (ptr) {
+            cJSON_free(ptr);
+        }
+    }
 };
 using CStringPtr = std::unique_ptr<char, CStringDeleter>;
 
@@ -32,10 +37,13 @@ using CStringPtr = std::unique_ptr<char, CStringDeleter>;
         cJSON_Delete(item);
         return false;
     }
-    if (cJSON_HasObjectItem(root, key)) {
-        return cJSON_ReplaceItemInObjectCaseSensitive(root, key, item);
+    const bool ok = cJSON_HasObjectItem(root, key)
+                        ? cJSON_ReplaceItemInObjectCaseSensitive(root, key, item)
+                        : cJSON_AddItemToObject(root, key, item);
+    if (!ok) {
+        cJSON_Delete(item);
     }
-    return cJSON_AddItemToObject(root, key, item);
+    return ok;
 }
 
 [[nodiscard]] bool parse_usage_obj(const cJSON *usage_obj, Usage &out_usage)

@@ -364,8 +364,8 @@ esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
     const bool reused = session.has_live_conn;
     esp_err_t err = esp_http_client_perform(session.http.get());
-    if (err != ESP_OK && reused && !ctx.status_captured && !ctx.callback_invoked &&
-        !ctx.callback_aborted) {
+    if (err != ESP_OK && err != ESP_ERR_HTTP_EAGAIN && err != ESP_ERR_TIMEOUT &&
+        reused && !ctx.status_captured && !ctx.callback_invoked && !ctx.callback_aborted) {
         ESP_LOGW(TAG, "Keep-alive connection closed by peer (%s), reconnecting...",
                  esp_err_to_name(err));
         session.close_transport();

@@ -295,8 +295,9 @@ namespace {
     }
 
     if (const int64_t fetch_res = esp_http_client_fetch_headers(http); fetch_res < 0) {
-        ESP_LOGE(TAG, "esp_http_client_fetch_headers failed");
-        return ESP_FAIL;
+        ESP_LOGE(TAG, "esp_http_client_fetch_headers failed (%lld)",
+                 static_cast<long long>(fetch_res));
+        return (fetch_res == -ESP_ERR_HTTP_EAGAIN) ? ESP_ERR_TIMEOUT : ESP_FAIL;
     }
 
     return ESP_OK;
@@ -389,8 +390,9 @@ namespace {
     }
 
     if (const int64_t fetch_res = esp_http_client_fetch_headers(http); fetch_res < 0) {
-        ESP_LOGE(TAG, "esp_http_client_fetch_headers failed");
-        return ESP_FAIL;
+        ESP_LOGE(TAG, "esp_http_client_fetch_headers failed (%lld)",
+                 static_cast<long long>(fetch_res));
+        return (fetch_res == -ESP_ERR_HTTP_EAGAIN) ? ESP_ERR_TIMEOUT : ESP_FAIL;
     }
 
     return ESP_OK;
@@ -436,7 +438,7 @@ template <typename SendFn>
 {
     const bool reused = session.has_live_conn;
     esp_err_t err = send_fn(session.http.get());
-    if (err != ESP_OK && reused) {
+    if (err != ESP_OK && err != ESP_ERR_HTTP_EAGAIN && err != ESP_ERR_TIMEOUT && reused) {
         ESP_LOGW(TAG, "Keep-alive connection closed by peer (%s), reconnecting...",
                  esp_err_to_name(err));
         session.close_transport();
