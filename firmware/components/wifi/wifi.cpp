@@ -67,6 +67,9 @@ void event_handler([[maybe_unused]] void *arg,
         if (g_state.event_group) {
             xEventGroupSetBits(g_state.event_group, CONNECTED_BIT);
         }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP) {
+        ESP_LOGW(TAG, "Wi-Fi lost IP address");
+        g_state.connected.store(false, std::memory_order_release);
     }
 }
 
@@ -128,7 +131,7 @@ esp_err_t connect_sta(const StaConfig &config)
         return err;
     }
     if (const auto err = esp_event_handler_instance_register(
-            IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, nullptr, &g_state.ip_event_inst);
+            IP_EVENT, ESP_EVENT_ANY_ID, &event_handler, nullptr, &g_state.ip_event_inst);
         err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to register IP_EVENT handler: %s", esp_err_to_name(err));
         disconnect();
@@ -136,12 +139,14 @@ esp_err_t connect_sta(const StaConfig &config)
     }
 
     wifi_config_t wifi_cfg{};
-    std::copy_n(config.ssid.data(),
-                std::min(config.ssid.size(), sizeof(wifi_cfg.sta.ssid) - 1),
-                wifi_cfg.sta.ssid);
-    std::copy_n(config.password.data(),
-                std::min(config.password.size(), sizeof(wifi_cfg.sta.password) - 1),
-                wifi_cfg.sta.password);
+    if (config.ssid.size() > sizeof(wifi_cfg.sta.ssid) ||
+        config.password.size() > sizeof(wifi_cfg.sta.password)) {
+        ESP_LOGE(TAG, "Wi-Fi SSID or password exceeds maximum allowed length");
+        disconnect();
+        return ESP_ERR_INVALID_ARG;
+    }
+    std::copy_n(config.ssid.data(), config.ssid.size(), wifi_cfg.sta.ssid);
+    std::copy_n(config.password.data(), config.password.size(), wifi_cfg.sta.password);
     wifi_cfg.sta.threshold.authmode =
         config.password.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
 
@@ -200,7 +205,7 @@ void disconnect() noexcept
         g_state.wifi_event_inst = nullptr;
     }
     if (g_state.ip_event_inst) {
-        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, g_state.ip_event_inst);
+        esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID, g_state.ip_event_inst);
         g_state.ip_event_inst = nullptr;
     }
     if (g_state.wifi_started) {
