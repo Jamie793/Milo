@@ -1,6 +1,7 @@
 name: astrbot_plugin_milo
+display_name: Milo终端
 desc: Milo 语音硬件终端 WebSocket 平台适配器与本地硬件控制工具集
-help: 在 AstrBot WebUI 的「平台」页面添加 milo_hardware 适配器并配置监听端口与 Token。
+help: 在 AstrBot WebUI 的「平台」页面添加「Milo终端」（milo_hardware）适配器并配置监听端口与 Token。
 version: v0.1.0
 author: Milo
 repo: ""

@@ -109,14 +109,44 @@ class MiloMessageEvent(AstrMessageEvent):
             self._has_send_oper = True
 
 
+MILO_CONFIG_METADATA: dict[str, dict[str, Any]] = {
+    "host": {
+        "description": "反向 Websocket 主机",
+        "type": "string",
+        "hint": "AstrBot 将作为服务器端。",
+    },
+    "port": {
+        "description": "反向 Websocket 端口",
+        "type": "int",
+        "hint": "AstrBot WebSocket 服务端监听端口，默认 8765。",
+    },
+    "token": {
+        "description": "反向 Websocket Token",
+        "type": "string",
+        "hint": "反向 Websocket Token。未设置则不启用 Token 验证。",
+    },
+    "logo_token": {
+        "description": "Logo Token",
+        "type": "string",
+        "invisible": True,
+    },
+}
+
+
 @register_platform_adapter(
     "milo_hardware",
     "Milo 语音硬件终端（WebSocket 双向流式 + 硬件工具控制）",
     default_config_tmpl={
+        "id": "Milo终端",
+        "type": "milo_hardware",
+        "enable": True,
         "host": "0.0.0.0",
         "port": 8765,
-        "token": "change-me-milo-token",
+        "token": "",
     },
+    config_metadata=MILO_CONFIG_METADATA,
+    adapter_display_name="Milo终端",
+    logo_path="logo.png",
     support_streaming_message=True,
 )
 class MiloPlatformAdapter(Platform):
@@ -139,7 +169,9 @@ class MiloPlatformAdapter(Platform):
         self.metadata = PlatformMetadata(
             name="milo_hardware",
             description="Milo 语音硬件终端",
-            id=str(self.config.get("id", "milo_hardware")),
+            id=str(self.config.get("id", "Milo终端")),
+            adapter_display_name="Milo终端",
+            logo_path="logo.png",
             support_streaming_message=True,
         )
 
@@ -261,7 +293,7 @@ class MiloPlatformAdapter(Platform):
 
         abm = AstrBotMessage()
         abm.type = MessageType.FRIEND_MESSAGE
-        abm.self_id = "milo_astrbot"
+        abm.self_id = str(self.config.get("id") or "Milo终端")
         abm.session_id = device_session.device_id
         abm.message_id = turn_id
         abm.sender = MessageMember(
