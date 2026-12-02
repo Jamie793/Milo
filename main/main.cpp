@@ -3,6 +3,8 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
 
 #include "app_config.hpp"
@@ -49,7 +51,12 @@ std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
     cfg.stt.timeout_ms = 30000;
     cfg.stt_params.language = "zh";
 
-    // 5. 流式 LLM（带米诺人格提示词与多轮上下文）
+    // 5. 对话后端切换（DirectLLM 直连大模型 / AstrBot 双向 WebSocket Agent）
+    cfg.backend = Milo::AppConfig::USE_ASTRBOT_BACKEND
+                      ? VoiceAssistant::BackendMode::AstrBot
+                      : VoiceAssistant::BackendMode::DirectLLM;
+
+    // 5a. DirectLLM 配置（带米诺人格提示词与多轮上下文）
     cfg.llm.base_url = std::string{Milo::AppConfig::LLM_BASE_URL};
     cfg.llm.api_key = std::string{Milo::AppConfig::LLM_API_KEY};
     cfg.llm.model = std::string{Milo::AppConfig::LLM_MODEL};
@@ -57,6 +64,12 @@ std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
     cfg.llm_params.temperature = 0.7f;
     cfg.llm_params.max_tokens = 512;
     cfg.system_prompt = std::string{Milo::SYSTEM_PROMPT};
+
+    // 5b. AstrBot 配置（多轮记忆、工具调用与硬件控制由 AstrBot 统一托管）
+    cfg.astrbot.ws_url = std::string{Milo::AppConfig::ASTRBOT_WS_URL};
+    cfg.astrbot.device_id = std::string{Milo::AppConfig::ASTRBOT_DEVICE_ID};
+    cfg.astrbot.token = std::string{Milo::AppConfig::ASTRBOT_TOKEN};
+    cfg.astrbot.timeout_ms = 60000;
 
     // 6. 流式 TTS（并发接收 LLM 分句并流式推送至 PSRAM 播放缓冲）
     cfg.tts.base_url = std::string{Milo::AppConfig::TTS_BASE_URL};
@@ -112,4 +125,13 @@ extern "C" void app_main()
     }
 
     ESP_LOGI(TAG, "Milo voice assistant is live! Say '你好米诺' / '米诺米诺' / '米诺' to wake.");
+
+    if constexpr (Milo::AppConfig::USE_ASTRBOT_BACKEND &&
+                  Milo::AppConfig::ASTRBOT_BOOT_TEXT_TEST) {
+        ESP_LOGI(TAG, "[BootTest] Waiting 3s for AstrBot WS auth, then running direct text test...");
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        (void)s_assistant->submit_text("你好，用一句话跟我打个招呼");
+        (void)s_assistant->submit_text("把音量调到 60");
+        (void)s_assistant->submit_text("帮我查一下设备当前的状态");
+    }
 }

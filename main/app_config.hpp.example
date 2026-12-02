@@ -20,4 +20,12 @@ inline constexpr std::string_view TTS_API_KEY = "YOUR_TTS_API_KEY";
 inline constexpr std::string_view TTS_MODEL = "mimo-v2.5-tts-voicedesign";
 inline constexpr std::string_view TTS_VOICE = ""; // 留空用于 voicedesign；切到 mimo-v2.5-tts 时可填 "苏打"/"冰糖"/"Chloe" 等
 
+// 对话后端切换：false = DirectLLM（直连 OpenAI 兼容 LLM），true = AstrBot（WebSocket 双向 Agent）
+inline constexpr bool USE_ASTRBOT_BACKEND = false;
+
+inline constexpr std::string_view ASTRBOT_WS_URL = "ws://192.168.1.10:8765";
+inline constexpr std::string_view ASTRBOT_DEVICE_ID = "10001";
+inline constexpr std::string_view ASTRBOT_TOKEN = "change-me-milo-token";
+inline constexpr bool ASTRBOT_BOOT_TEXT_TEST = false; // 开机跳过 STT 自动发文本联调测试
+
 } // namespace Milo::AppConfig

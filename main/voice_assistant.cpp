@@ -5,11 +5,15 @@
 #include <cctype>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <utility>
 #include <vector>
 
+#include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -22,6 +26,18 @@ namespace VoiceAssistant {
 namespace {
 
 constexpr const char *TAG = "voice_assistant";
+constexpr size_t MAX_SPEAK_QUEUE_SIZE = 4;
+
+struct CJsonDeleter {
+    void operator()(cJSON *ptr) const noexcept
+    {
+        if (ptr) {
+            cJSON_Delete(ptr);
+        }
+    }
+};
+
+using JsonPtr = std::unique_ptr<cJSON, CJsonDeleter>;
 
 [[nodiscard]] std::string trim_copy(std::string_view sv)
 {
@@ -152,7 +168,13 @@ struct Assistant::Impl {
 
     std::unique_ptr<STT::Client> stt_client;
     std::unique_ptr<LLM::Client> llm_client;
+    std::unique_ptr<AstrBot::Client> astrbot_client;
     std::unique_ptr<TTS::Client> tts_client;
+
+    std::map<std::string, AstrBot::ToolHandler> custom_tools;
+    SemaphoreHandle_t speak_mutex = nullptr;
+    std::deque<std::string> speak_queue;
+    std::deque<std::string> text_input_queue;
 
     Detail::PcmStreamPlayer player;
     SentenceQueue sentence_queue;
@@ -205,12 +227,36 @@ struct Assistant::Impl {
         }
 
         stt_client = std::make_unique<STT::Client>(config.stt);
-        llm_client = std::make_unique<LLM::Client>(config.llm);
         tts_client = std::make_unique<TTS::Client>(config.tts);
 
+        speak_mutex = xSemaphoreCreateMutex();
+        if (!speak_mutex) {
+            stop();
+            return ESP_ERR_NO_MEM;
+        }
+        speak_queue.clear();
+        text_input_queue.clear();
+
         history.clear();
-        if (!config.system_prompt.empty()) {
-            history.push_back(LLM::Message::system(config.system_prompt));
+        if (config.backend == BackendMode::DirectLLM) {
+            llm_client = std::make_unique<LLM::Client>(config.llm);
+            if (!config.system_prompt.empty()) {
+                history.push_back(LLM::Message::system(config.system_prompt));
+            }
+        } else {
+            astrbot_client = std::make_unique<AstrBot::Client>(config.astrbot);
+            register_builtin_tools();
+            for (const auto &[name, handler] : custom_tools) {
+                astrbot_client->register_tool(name, handler);
+            }
+            astrbot_client->set_speak_callback([this](std::string_view text) {
+                push_speak(text);
+            });
+            if (const auto err = astrbot_client->start(); err != ESP_OK) {
+                ESP_LOGE(TAG, "AstrBot client start failed: %s", esp_err_to_name(err));
+                stop();
+                return err;
+            }
         }
 
         turn_start_sem = xSemaphoreCreateBinary();
@@ -286,6 +332,14 @@ struct Assistant::Impl {
         delete_sem(feed_done_sem);
         delete_sem(tts_exit_sem);
         delete_sem(main_done_sem);
+        delete_sem(speak_mutex);
+
+        if (astrbot_client) {
+            astrbot_client->stop();
+            astrbot_client.reset();
+        }
+        speak_queue.clear();
+        text_input_queue.clear();
 
         sentence_queue.deinit();
         wake_engine.deinit();
@@ -297,6 +351,171 @@ struct Assistant::Impl {
         tts_client.reset();
         history.clear();
         state.store(State::Stopped, std::memory_order_release);
+    }
+
+    void register_builtin_tools()
+    {
+        if (!astrbot_client) {
+            return;
+        }
+
+        astrbot_client->register_tool(
+            "set_volume",
+            [this](std::string_view args_json) -> AstrBot::ToolResult {
+                const JsonPtr root{
+                    cJSON_ParseWithLength(args_json.data(), args_json.size())};
+                if (!root || !cJSON_IsObject(root.get())) {
+                    return AstrBot::ToolResult{
+                        .ok = false,
+                        .result_json = "{}",
+                        .error = "invalid json arguments",
+                    };
+                }
+                const cJSON *level_item = cJSON_GetObjectItemCaseSensitive(root.get(), "level");
+                if (!cJSON_IsNumber(level_item)) {
+                    return AstrBot::ToolResult{
+                        .ok = false,
+                        .result_json = "{}",
+                        .error = "missing numeric field 'level'",
+                    };
+                }
+                const int raw_level = static_cast<int>(level_item->valuedouble);
+                const uint8_t clamped = static_cast<uint8_t>(
+                    std::clamp(raw_level, 0, static_cast<int>(BSP::SPEAKER_MAX_VOLUME)));
+                speaker.set_volume(clamped);
+                ESP_LOGI(TAG, "[Tool] set_volume -> %u%%", static_cast<unsigned>(clamped));
+
+                char buf[48]{};
+                std::snprintf(buf, sizeof(buf), "{\"volume\":%u}",
+                              static_cast<unsigned>(speaker.volume()));
+                return AstrBot::ToolResult{
+                    .ok = true,
+                    .result_json = buf,
+                    .error = {},
+                };
+            });
+
+        astrbot_client->register_tool(
+            "get_device_status",
+            [this]([[maybe_unused]] std::string_view args_json) -> AstrBot::ToolResult {
+                int rssi = 0;
+                wifi_ap_record_t ap_info{};
+                if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+                    rssi = ap_info.rssi;
+                }
+                const size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                const size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+                const int64_t uptime_sec = now_ms() / 1000;
+
+                char buf[192]{};
+                std::snprintf(buf,
+                              sizeof(buf),
+                              "{\"volume\":%u,\"wifi_rssi\":%d,\"free_heap_bytes\":%u,"
+                              "\"free_psram_bytes\":%u,\"uptime_sec\":%lld}",
+                              static_cast<unsigned>(speaker.volume()),
+                              rssi,
+                              static_cast<unsigned>(free_heap),
+                              static_cast<unsigned>(free_psram),
+                              static_cast<long long>(uptime_sec));
+                ESP_LOGI(TAG, "[Tool] get_device_status -> %s", buf);
+                return AstrBot::ToolResult{
+                    .ok = true,
+                    .result_json = buf,
+                    .error = {},
+                };
+            });
+    }
+
+    void push_speak(std::string_view text)
+    {
+        std::string trimmed = trim_copy(text);
+        if (trimmed.empty() || !speak_mutex) {
+            return;
+        }
+        xSemaphoreTake(speak_mutex, portMAX_DELAY);
+        if (speak_queue.size() >= MAX_SPEAK_QUEUE_SIZE) {
+            speak_queue.pop_front();
+        }
+        speak_queue.push_back(std::move(trimmed));
+        xSemaphoreGive(speak_mutex);
+    }
+
+    [[nodiscard]] bool push_text_input(std::string_view text)
+    {
+        std::string trimmed = trim_copy(text);
+        if (trimmed.empty() || !speak_mutex || !running.load(std::memory_order_acquire)) {
+            return false;
+        }
+        xSemaphoreTake(speak_mutex, portMAX_DELAY);
+        if (text_input_queue.size() >= MAX_SPEAK_QUEUE_SIZE) {
+            text_input_queue.pop_front();
+        }
+        text_input_queue.push_back(std::move(trimmed));
+        xSemaphoreGive(speak_mutex);
+        return true;
+    }
+
+    [[nodiscard]] bool pop_text_input(std::string &out)
+    {
+        if (!speak_mutex) {
+            return false;
+        }
+        xSemaphoreTake(speak_mutex, portMAX_DELAY);
+        if (text_input_queue.empty()) {
+            xSemaphoreGive(speak_mutex);
+            return false;
+        }
+        out = std::move(text_input_queue.front());
+        text_input_queue.pop_front();
+        xSemaphoreGive(speak_mutex);
+        return true;
+    }
+
+    [[nodiscard]] bool pop_speak(std::string &out)
+    {
+        if (!speak_mutex) {
+            return false;
+        }
+        xSemaphoreTake(speak_mutex, portMAX_DELAY);
+        if (speak_queue.empty()) {
+            xSemaphoreGive(speak_mutex);
+            return false;
+        }
+        out = std::move(speak_queue.front());
+        speak_queue.pop_front();
+        xSemaphoreGive(speak_mutex);
+        return true;
+    }
+
+    void speak_proactive(std::string_view text)
+    {
+        if (text.empty()) {
+            return;
+        }
+        ESP_LOGI(TAG, "[Proactive Speak] %.*s", static_cast<int>(text.size()), text.data());
+        state.store(State::ThinkingAndSpeaking, std::memory_order_release);
+        turn_aborted.store(false, std::memory_order_release);
+
+        if (const auto err =
+                player.start(speaker, config.pcm_buffer_bytes, config.pcm_prebuffer_bytes);
+            err != ESP_OK) {
+            ESP_LOGE(TAG, "PcmStreamPlayer start failed: %s", esp_err_to_name(err));
+            return;
+        }
+
+        sentence_queue.reset();
+        (void)xSemaphoreTake(turn_done_sem, 0);
+        xSemaphoreGive(turn_start_sem);
+
+        Detail::SentenceSplitter splitter;
+        const auto enqueue_sentence = [&](std::string sentence) {
+            sentence_queue.push(std::move(sentence));
+        };
+        splitter.feed(text, enqueue_sentence);
+        splitter.flush(enqueue_sentence);
+
+        sentence_queue.close();
+        xSemaphoreTake(turn_done_sem, portMAX_DELAY);
     }
 
     void pause_mic() noexcept
@@ -613,7 +832,12 @@ struct Assistant::Impl {
 
         ESP_LOGI(TAG, "STT latency: %lld ms", static_cast<long long>(now_ms() - turn_t0));
 
-        // 2. Streaming LLM -> Streaming SentenceSplitter -> Concurrent Streaming TTS -> I2S
+        return process_text_turn(user_text, turn_t0);
+    }
+
+    [[nodiscard]] bool process_text_turn(std::string_view user_text, int64_t turn_t0)
+    {
+        // 2. Streaming Backend (LLM/AstrBot) -> Streaming SentenceSplitter -> Concurrent Streaming TTS -> I2S
         state.store(State::ThinkingAndSpeaking, std::memory_order_release);
         turn_aborted.store(false, std::memory_order_release);
 
@@ -628,9 +852,6 @@ struct Assistant::Impl {
         (void)xSemaphoreTake(turn_done_sem, 0);
         xSemaphoreGive(turn_start_sem);
 
-        std::vector<LLM::Message> request_messages = history;
-        request_messages.push_back(LLM::Message::user(user_text));
-
         Detail::SentenceSplitter splitter;
         std::string assistant_reply;
         bool assistant_printed_header = false;
@@ -640,55 +861,106 @@ struct Assistant::Impl {
             sentence_queue.push(std::move(sentence));
         };
 
-        const esp_err_t llm_err = llm_client->chat_stream(
-            request_messages,
-            [&](const LLM::StreamEvent &event) -> bool {
-                if (!running.load(std::memory_order_acquire)) {
-                    return false;
-                }
-                switch (event.type) {
-                case LLM::StreamEventType::Content:
-                    if (!first_token_logged) {
-                        first_token_logged = true;
-                        ESP_LOGI(TAG, "LLM first token latency: %lld ms",
-                                 static_cast<long long>(now_ms() - turn_t0));
+        esp_err_t chat_err = ESP_OK;
+
+        if (config.backend == BackendMode::DirectLLM) {
+            std::vector<LLM::Message> request_messages = history;
+            request_messages.push_back(LLM::Message::user(user_text));
+
+            chat_err = llm_client->chat_stream(
+                request_messages,
+                [&](const LLM::StreamEvent &event) -> bool {
+                    if (!running.load(std::memory_order_acquire)) {
+                        return false;
                     }
-                    if (!assistant_printed_header) {
-                        std::printf("[Milo/LLM] ");
-                        assistant_printed_header = true;
+                    switch (event.type) {
+                    case LLM::StreamEventType::Content:
+                        if (!first_token_logged) {
+                            first_token_logged = true;
+                            ESP_LOGI(TAG, "LLM first token latency: %lld ms",
+                                     static_cast<long long>(now_ms() - turn_t0));
+                        }
+                        if (!assistant_printed_header) {
+                            std::printf("[Milo/LLM] ");
+                            assistant_printed_header = true;
+                        }
+                        std::fwrite(event.delta.data(), 1, event.delta.size(), stdout);
+                        std::fflush(stdout);
+                        assistant_reply.append(event.delta.data(), event.delta.size());
+                        splitter.feed(event.delta, enqueue_sentence);
+                        break;
+
+                    case LLM::StreamEventType::Done:
+                        splitter.flush(enqueue_sentence);
+                        break;
+
+                    case LLM::StreamEventType::Error:
+                        ESP_LOGE(TAG, "LLM stream error (http=%d): %.*s",
+                                 event.http_status,
+                                 static_cast<int>(event.delta.size()),
+                                 event.delta.data());
+                        return false;
+
+                    case LLM::StreamEventType::Reasoning:
+                    case LLM::StreamEventType::Usage:
+                        break;
                     }
-                    std::fwrite(event.delta.data(), 1, event.delta.size(), stdout);
-                    std::fflush(stdout);
-                    assistant_reply.append(event.delta.data(), event.delta.size());
-                    splitter.feed(event.delta, enqueue_sentence);
-                    break;
+                    return true;
+                },
+                config.llm_params);
+        } else {
+            chat_err = astrbot_client->chat_stream(
+                user_text,
+                [&](const AstrBot::StreamEvent &event) -> bool {
+                    if (!running.load(std::memory_order_acquire)) {
+                        return false;
+                    }
+                    switch (event.type) {
+                    case AstrBot::StreamEventType::Delta:
+                        if (!first_token_logged) {
+                            first_token_logged = true;
+                            ESP_LOGI(TAG, "AstrBot first token latency: %lld ms",
+                                     static_cast<long long>(now_ms() - turn_t0));
+                        }
+                        if (!assistant_printed_header) {
+                            std::printf("[Milo/AstrBot] ");
+                            assistant_printed_header = true;
+                        }
+                        std::fwrite(event.text.data(), 1, event.text.size(), stdout);
+                        std::fflush(stdout);
+                        assistant_reply.append(event.text.data(), event.text.size());
+                        splitter.feed(event.text, enqueue_sentence);
+                        break;
 
-                case LLM::StreamEventType::Done:
-                    splitter.flush(enqueue_sentence);
-                    break;
+                    case AstrBot::StreamEventType::Status:
+                        ESP_LOGI(TAG, "AstrBot status: %.*s (tool=%.*s)",
+                                 static_cast<int>(event.text.size()),
+                                 event.text.data(),
+                                 static_cast<int>(event.tool.size()),
+                                 event.tool.data());
+                        break;
 
-                case LLM::StreamEventType::Error:
-                    ESP_LOGE(TAG, "LLM stream error (http=%d): %.*s",
-                             event.http_status,
-                             static_cast<int>(event.delta.size()),
-                             event.delta.data());
-                    return false;
+                    case AstrBot::StreamEventType::Done:
+                        splitter.flush(enqueue_sentence);
+                        break;
 
-                case LLM::StreamEventType::Reasoning:
-                case LLM::StreamEventType::Usage:
-                    break;
-                }
-                return true;
-            },
-            config.llm_params);
+                    case AstrBot::StreamEventType::Error:
+                        ESP_LOGE(TAG, "AstrBot stream error: %.*s",
+                                 static_cast<int>(event.text.size()),
+                                 event.text.data());
+                        return false;
+                    }
+                    return true;
+                });
+        }
 
         if (assistant_printed_header) {
             std::printf("\n");
             std::fflush(stdout);
         }
 
-        if (llm_err != ESP_OK) {
-            ESP_LOGE(TAG, "LLM chat_stream failed: %s", esp_err_to_name(llm_err));
+        if (chat_err != ESP_OK) {
+            ESP_LOGE(TAG, "Chat stream failed: %s", esp_err_to_name(chat_err));
             if (assistant_reply.empty()) {
                 turn_aborted.store(true, std::memory_order_release);
             } else {
@@ -701,9 +973,11 @@ struct Assistant::Impl {
 
         assistant_reply = trim_copy(assistant_reply);
         if (!assistant_reply.empty()) {
-            history.push_back(LLM::Message::user(user_text));
-            history.push_back(LLM::Message::assistant(assistant_reply));
-            trim_history();
+            if (config.backend == BackendMode::DirectLLM) {
+                history.push_back(LLM::Message::user(user_text));
+                history.push_back(LLM::Message::assistant(assistant_reply));
+                trim_history();
+            }
             return true;
         }
         return false;
@@ -724,7 +998,27 @@ struct Assistant::Impl {
             ESP_LOGI(TAG, "[Idle] Listening for wake word...");
 
             bool woken = false;
+            std::string proactive_text;
+            std::string injected_text;
             while (running.load(std::memory_order_acquire) && !woken) {
+                if (pop_speak(proactive_text)) {
+                    pause_mic();
+                    speak_proactive(proactive_text);
+                    resume_mic(true);
+                    state.store(State::IdleListening, std::memory_order_release);
+                    continue;
+                }
+                if (pop_text_input(injected_text)) {
+                    ESP_LOGI(TAG, "[Direct Text] %s", injected_text.c_str());
+                    const int64_t t0 = now_ms();
+                    turn_t0_ms.store(t0, std::memory_order_release);
+                    pause_mic();
+                    play_ack_chime();
+                    (void)process_text_turn(injected_text, t0);
+                    resume_mic(true);
+                    state.store(State::IdleListening, std::memory_order_release);
+                    continue;
+                }
                 if (!wake_engine.fetch(frame, 100)) {
                     continue;
                 }
@@ -786,6 +1080,22 @@ struct Assistant::Impl {
 
 Assistant::Assistant() = default;
 Assistant::~Assistant() = default;
+
+void Assistant::register_tool(std::string name, AstrBot::ToolHandler handler)
+{
+    if (!impl_) {
+        impl_ = std::make_unique<Impl>();
+    }
+    if (impl_->astrbot_client) {
+        impl_->astrbot_client->register_tool(name, handler);
+    }
+    impl_->custom_tools[std::move(name)] = std::move(handler);
+}
+
+bool Assistant::submit_text(std::string_view text)
+{
+    return impl_ && impl_->push_text_input(text);
+}
 
 esp_err_t Assistant::start(const Config &config)
 {

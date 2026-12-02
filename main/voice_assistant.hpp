@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "astrbot.hpp"
 #include "bsp.hpp"
 #include "esp_err.h"
 #include "llm.hpp"
@@ -37,6 +38,14 @@ enum class State {
 };
 
 /**
+ * @brief Conversation backend selection.
+ */
+enum class BackendMode {
+    DirectLLM = 0, /**< Direct OpenAI-compatible HTTP SSE LLM */
+    AstrBot,       /**< Bidirectional WebSocket AstrBot Agent */
+};
+
+/**
  * @brief Aggregated configuration for the full streaming voice assistant loop.
  */
 struct Config {
@@ -47,9 +56,13 @@ struct Config {
     STT::Config stt{};
     STT::Params stt_params{};
 
+    BackendMode backend = BackendMode::DirectLLM;
+
     LLM::Config llm{};
     LLM::Params llm_params{};
     std::string system_prompt;
+
+    AstrBot::Config astrbot{};
 
     TTS::Config tts{};
     TTS::Params tts_params{};
@@ -78,6 +91,20 @@ public:
 
     Assistant(const Assistant &) = delete;
     Assistant &operator=(const Assistant &) = delete;
+
+    /**
+     * @brief Register an additional local hardware tool handler for AstrBot mode.
+     *
+     * Built-in tools (set_volume, get_device_status) are registered automatically.
+     */
+    void register_tool(std::string name, AstrBot::ToolHandler handler);
+
+    /**
+     * @brief Queue a text utterance directly (bypassing wake-word and STT).
+     *
+     * Executed in IdleListening state through the active backend and TTS pipeline.
+     */
+    [[nodiscard]] bool submit_text(std::string_view text);
 
     [[nodiscard]] esp_err_t start(const Config &config);
     void stop() noexcept;
