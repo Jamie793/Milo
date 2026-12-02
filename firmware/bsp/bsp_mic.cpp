@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <limits>
 #include <utility>
 
@@ -82,7 +83,8 @@ constexpr size_t PCM_CHUNK_FRAMES = 256;
 struct Microphone::Impl {
     MicConfig config{};
     HAL::I2sRxChannel i2s_rx;
-    uint8_t bit_shift = MIC_DEFAULT_BIT_SHIFT;
+    std::atomic<uint8_t> bit_shift{MIC_DEFAULT_BIT_SHIFT};
+    std::array<int32_t, PCM_CHUNK_FRAMES * 2U> raw_buf{};
 };
 
 Microphone::Microphone()
@@ -112,7 +114,8 @@ Status Microphone::init(const MicConfig &config)
     deinit();
 
     impl_->config = config;
-    impl_->bit_shift = std::min(config.bit_shift, MIC_MAX_BIT_SHIFT);
+    impl_->bit_shift.store(std::min(config.bit_shift, MIC_MAX_BIT_SHIFT),
+                           std::memory_order_release);
 
     const HAL::I2sRxConfig rx_cfg{
         .port = config.i2s_port,
@@ -147,7 +150,7 @@ Status Microphone::init(const MicConfig &config)
                     impl_->config.din_pin,
                     static_cast<unsigned long>(impl_->config.sample_rate),
                     channel_mode_name(impl_->config.channel_mode),
-                    static_cast<unsigned>(impl_->bit_shift));
+                    static_cast<unsigned>(impl_->bit_shift.load(std::memory_order_acquire)));
     return Status::Ok;
 }
 
@@ -188,13 +191,13 @@ Status Microphone::set_sample_rate(uint32_t sample_rate)
 void Microphone::set_bit_shift(uint8_t bit_shift) noexcept
 {
     if (impl_) {
-        impl_->bit_shift = std::min(bit_shift, MIC_MAX_BIT_SHIFT);
+        impl_->bit_shift.store(std::min(bit_shift, MIC_MAX_BIT_SHIFT), std::memory_order_release);
     }
 }
 
 uint8_t Microphone::bit_shift() const noexcept
 {
-    return impl_ ? impl_->bit_shift : MIC_DEFAULT_BIT_SHIFT;
+    return impl_ ? impl_->bit_shift.load(std::memory_order_acquire) : MIC_DEFAULT_BIT_SHIFT;
 }
 
 Status Microphone::discard(uint32_t duration_ms, uint32_t timeout_ms)
@@ -214,7 +217,7 @@ Status Microphone::discard(uint32_t duration_ms, uint32_t timeout_ms)
         return Status::Ok;
     }
 
-    std::array<int32_t, PCM_CHUNK_FRAMES * 2U> raw_buf{};
+    auto &raw_buf = impl_->raw_buf;
     size_t remaining_frames = total_frames;
 
     while (remaining_frames > 0) {
@@ -260,7 +263,8 @@ Status Microphone::read_pcm(std::span<int16_t> out_samples,
     const size_t slots_per_frame = stereo_slots ? 2U : 1U;
     const size_t bytes_per_frame = sizeof(int32_t) * slots_per_frame;
 
-    std::array<int32_t, PCM_CHUNK_FRAMES * 2U> raw_buf{};
+    auto &raw_buf = impl_->raw_buf;
+    const uint8_t bit_shift = impl_->bit_shift.load(std::memory_order_acquire);
     size_t offset = 0;
 
     int32_t raw_min = std::numeric_limits<int32_t>::max();
@@ -309,7 +313,7 @@ Status Microphone::read_pcm(std::span<int16_t> out_samples,
                 }
             }
 
-            const int16_t pcm = raw_to_pcm16(raw, impl_->bit_shift);
+            const int16_t pcm = raw_to_pcm16(raw, bit_shift);
             out_samples[offset++] = pcm;
 
             if (stats) {

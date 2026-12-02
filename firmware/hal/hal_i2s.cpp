@@ -80,6 +80,18 @@ struct I2sRxChannel::Impl {
     i2s_chan_handle_t handle = nullptr;
     bool enabled = false;
     uint32_t sample_rate = 0;
+
+    ~Impl()
+    {
+        if (handle) {
+            if (enabled) {
+                i2s_channel_disable(handle);
+                enabled = false;
+            }
+            i2s_del_channel(handle);
+            handle = nullptr;
+        }
+    }
 };
 
 I2sRxChannel::I2sRxChannel()
@@ -247,6 +259,18 @@ struct I2sTxChannel::Impl {
     uint32_t sample_rate = 0;
     I2sDataWidth data_width = I2sDataWidth::Bits16;
     I2sSlotMode slot_mode = I2sSlotMode::MonoLeft;
+
+    ~Impl()
+    {
+        if (handle) {
+            if (enabled) {
+                i2s_channel_disable(handle);
+                enabled = false;
+            }
+            i2s_del_channel(handle);
+            handle = nullptr;
+        }
+    }
 };
 
 I2sTxChannel::I2sTxChannel()

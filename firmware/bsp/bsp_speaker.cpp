@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -21,6 +22,7 @@ constexpr int32_t VOLUME_SCALE_ONE = 1 << VOLUME_SCALE_SHIFT;
 constexpr float TWO_PI = 6.28318530717958647692f;
 constexpr float TONE_PEAK_AMPLITUDE = 10000.0f;
 constexpr uint32_t TONE_FADE_MS = 10;
+constexpr std::array<int16_t, PCM_CHUNK_SAMPLES> SILENCE_BUF{};
 
 [[nodiscard]] constexpr Status from_hal_status(HAL::Status status) noexcept
 {
@@ -74,9 +76,14 @@ struct Speaker::Impl {
     SpeakerConfig config{};
     HAL::I2sTxChannel i2s_tx;
     HAL::GpioOutput sd_pin;
-    bool muted = false;
-    uint8_t volume = SPEAKER_DEFAULT_VOLUME;
+    std::atomic<bool> muted{false};
+    std::atomic<uint8_t> volume{SPEAKER_DEFAULT_VOLUME};
     float software_gain = SPEAKER_DEFAULT_GAIN;
+
+    ~Impl()
+    {
+        (void)set_amp_enabled(false);
+    }
 
     [[nodiscard]] Status set_amp_enabled(bool enabled) noexcept
     {
@@ -114,9 +121,9 @@ Status Speaker::init(const SpeakerConfig &config)
     deinit();
 
     impl_->config = config;
-    impl_->volume = std::min(config.volume, SPEAKER_MAX_VOLUME);
+    impl_->volume.store(std::min(config.volume, SPEAKER_MAX_VOLUME), std::memory_order_release);
     impl_->software_gain = std::clamp(config.software_gain, 0.1f, SPEAKER_MAX_GAIN);
-    impl_->muted = false;
+    impl_->muted.store(false, std::memory_order_release);
 
     if (config.sd_pin != PIN_NONE) {
         // I2S 时钟稳定前先关断功放，避免上电爆音
@@ -156,7 +163,7 @@ Status Speaker::init(const SpeakerConfig &config)
                     impl_->config.sd_pin,
                     static_cast<unsigned long>(impl_->config.sample_rate),
                     (impl_->config.channels == AudioChannels::Stereo) ? "stereo" : "mono",
-                    static_cast<unsigned>(impl_->volume),
+                    static_cast<unsigned>(impl_->volume.load(std::memory_order_acquire)),
                     static_cast<double>(impl_->software_gain));
     return Status::Ok;
 }
@@ -169,7 +176,7 @@ void Speaker::deinit() noexcept
     (void)impl_->set_amp_enabled(false);
     impl_->i2s_tx.deinit();
     impl_->sd_pin.deinit();
-    impl_->muted = false;
+    impl_->muted.store(false, std::memory_order_release);
 }
 
 bool Speaker::is_initialized() const noexcept
@@ -204,13 +211,13 @@ Status Speaker::set_sample_rate(uint32_t sample_rate, AudioChannels channels)
 void Speaker::set_volume(uint8_t volume) noexcept
 {
     if (impl_) {
-        impl_->volume = std::min(volume, SPEAKER_MAX_VOLUME);
+        impl_->volume.store(std::min(volume, SPEAKER_MAX_VOLUME), std::memory_order_release);
     }
 }
 
 uint8_t Speaker::volume() const noexcept
 {
-    return impl_ ? impl_->volume : SPEAKER_DEFAULT_VOLUME;
+    return impl_ ? impl_->volume.load(std::memory_order_acquire) : SPEAKER_DEFAULT_VOLUME;
 }
 
 Status Speaker::set_mute(bool mute)
@@ -218,13 +225,13 @@ Status Speaker::set_mute(bool mute)
     if (!impl_ || !impl_->i2s_tx.is_initialized()) {
         return Status::InvalidState;
     }
-    impl_->muted = mute;
+    impl_->muted.store(mute, std::memory_order_release);
     return impl_->set_amp_enabled(!mute);
 }
 
 bool Speaker::is_muted() const noexcept
 {
-    return impl_ && impl_->muted;
+    return impl_ && impl_->muted.load(std::memory_order_acquire);
 }
 
 Status Speaker::write_pcm(std::span<const int16_t> samples,
@@ -241,7 +248,10 @@ Status Speaker::write_pcm(std::span<const int16_t> samples,
         return Status::Ok;
     }
 
-    const int32_t base_gain_q15 = impl_->muted ? 0 : volume_to_gain_q15(impl_->volume);
+    const int32_t base_gain_q15 =
+        impl_->muted.load(std::memory_order_acquire)
+            ? 0
+            : volume_to_gain_q15(impl_->volume.load(std::memory_order_acquire));
     const int32_t gain_q15 = static_cast<int32_t>(
         std::lround(static_cast<float>(base_gain_q15) * impl_->software_gain));
 
@@ -306,7 +316,6 @@ Status Speaker::play_silence(uint32_t duration_ms, uint32_t timeout_ms)
     const size_t ch = channel_count(impl_->config.channels);
     const size_t total_samples =
         (static_cast<size_t>(impl_->config.sample_rate) * duration_ms / 1000U) * ch;
-    constexpr std::array<int16_t, PCM_CHUNK_SAMPLES> SILENCE_BUF{};
 
     size_t remaining = total_samples;
     while (remaining > 0) {

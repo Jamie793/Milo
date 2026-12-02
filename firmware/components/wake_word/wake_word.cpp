@@ -195,6 +195,11 @@ esp_err_t Engine::init(const Config &config)
                          mn_err->phrases[i]->string ? mn_err->phrases[i]->string : "");
             }
         }
+        if (static_cast<size_t>(mn_err->num) >= config.wake_phrases.size()) {
+            ESP_LOGE(TAG, "All wake phrases were rejected by MultiNet");
+            deinit();
+            return ESP_ERR_INVALID_ARG;
+        }
     }
 
     mn_chunk_samples_ = static_cast<size_t>(mn->get_samp_chunksize(mn_data));

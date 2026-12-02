@@ -54,7 +54,7 @@ GpioOutput &GpioOutput::operator=(GpioOutput &&other) noexcept
 
 Status GpioOutput::init(PinId pin, bool initial_level)
 {
-    if (pin < 0) {
+    if (pin < 0 || pin >= static_cast<PinId>(GPIO_NUM_MAX)) {
         return Status::InvalidArg;
     }
 
