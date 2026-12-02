@@ -24,8 +24,15 @@
   ],
   "idf.port": "/dev/ttyUSB0",
   "idf.currentSetup": "/home/jamie793/.espressif/v6.1.1/esp-idf",
+  "idf.buildPath": "${workspaceFolder}/firmware/build",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3"
   },
-  "idf.flashType": "UART"
+  "idf.flashType": "UART",
+  "clangd.path": "/home/jamie793/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd",
+  "clangd.arguments": [
+    "--background-index",
+    "--query-driver=**",
+    "--compile-commands-dir=/mnt/data/project/Projects/Milo/firmware/build"
+  ]
 }

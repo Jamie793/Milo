@@ -34,7 +34,7 @@ sdkconfig
 
 # ESP-IDF dependencies
 # For older versions or manual component management
-/components/.idf/
+/firmware/components/.idf/
 **/components/.idf/
 # For modern ESP-IDF component manager
 managed_components/
@@ -78,7 +78,7 @@ Desktop.ini
 *.sln.docstates # Visual Studio
 
 # Local app config (copy from *.example)
-main/app_config.hpp
+firmware/main/app_config.hpp
 
 # Local agent plans & working notes
 agents/
