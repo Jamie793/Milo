@@ -277,20 +277,50 @@ struct Assistant::Impl {
         turn_aborted.store(false, std::memory_order_release);
         state.store(State::IdleListening, std::memory_order_release);
 
-        if (xTaskCreatePinnedToCore(
-                &Impl::tts_worker_entry, "tts_worker", 12288, this, 5, &tts_worker_task, 0) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(
+                &Impl::tts_worker_entry,
+                "tts_worker",
+                12288,
+                this,
+                5,
+                &tts_worker_task,
+                0,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create tts_worker task (free_internal=%u, free_psram=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
             stop();
             return ESP_ERR_NO_MEM;
         }
 
-        if (xTaskCreatePinnedToCore(
-                &Impl::mic_feed_entry, "mic_feed", 6144, this, 6, &mic_feed_task, 1) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(
+                &Impl::mic_feed_entry,
+                "mic_feed",
+                6144,
+                this,
+                6,
+                &mic_feed_task,
+                1,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create mic_feed task (free_internal=%u, free_psram=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
             stop();
             return ESP_ERR_NO_MEM;
         }
 
-        if (xTaskCreatePinnedToCore(
-                &Impl::main_loop_entry, "voice_main", 12288, this, 5, &main_task, 0) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(
+                &Impl::main_loop_entry,
+                "voice_main",
+                12288,
+                this,
+                5,
+                &main_task,
+                0,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create voice_main task (free_internal=%u, free_psram=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
             stop();
             return ESP_ERR_NO_MEM;
         }
@@ -601,7 +631,7 @@ struct Assistant::Impl {
         }
 
         xSemaphoreGive(feed_done_sem);
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
     }
 
     void tts_worker_loop()
@@ -704,7 +734,7 @@ struct Assistant::Impl {
         }
 
         xSemaphoreGive(tts_exit_sem);
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
     }
 
     [[nodiscard]] bool capture_utterance(std::vector<int16_t> &out_pcm, uint32_t wait_timeout_ms)
@@ -1111,7 +1141,7 @@ struct Assistant::Impl {
         }
 
         xSemaphoreGive(main_done_sem);
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
     }
 };
 
