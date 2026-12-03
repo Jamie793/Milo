@@ -56,7 +56,7 @@ bool MockBleBackend::write_chunk(std::span<const uint8_t> chunk)
     const std::string_view msg = *completed;
     if (msg.find("\"get_config\"") != std::string_view::npos) {
         emit_notify_json(
-            R"({"ok":true,"cmd":"get_config","config":{"provisioned":true,"wifi_ssid":"MiloHome","wifi_pass_set":true,"use_astrbot":true,"ab_ws_url":"ws://192.168.1.10:8765","ab_token_set":true,"spk_volume":85,"spk_gain":1.8}})");
+            R"({"ok":true,"cmd":"get_config","config":{"provisioned":true,"wifi_ssid":"MiloHome","wifi_pass_set":true,"use_astrbot":true,"ab_ws_url":"ws://192.168.1.10:8765","ab_token_set":true,"stt_base_url":"https://api.xiaomimimo.com/v1","stt_api_key_set":true,"stt_model":"mimo-v2.5-asr","tts_base_url":"https://api.xiaomimimo.com/v1","tts_api_key_set":true,"tts_model":"mimo-v2.5-tts","tts_voice":"冰糖","tts_voice_prompt":"语气温柔活泼，语速自然","tts_optimize_text_preview":false,"spk_volume":85,"spk_gain":1.8}})");
     } else if (msg.find("\"scan_wifi\"") != std::string_view::npos) {
         emit_notify_json(
             R"({"ok":true,"cmd":"scan_wifi","aps":[{"ssid":"MiloHome","rssi":-45,"auth":true},{"ssid":"GuestWiFi","rssi":-68,"auth":false}]})");

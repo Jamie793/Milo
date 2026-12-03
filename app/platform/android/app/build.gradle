@@ -67,7 +67,8 @@ android {
                         "-DHUXERUI_HOME=${huxeruiHome.absolutePath}",
                         "-DHUXERUI_OPTIMIZATION=${providers.gradleProperty('huxeruiOptimization').orElse('default').get()}",
                         "-DHUXERUI_ENABLE_LTO=${providers.gradleProperty('huxeruiLto').orElse('OFF').get()}",
-                        "-DHUXERUI_ENABLE_PROFILING=${providers.gradleProperty('huxeruiProfiling').orElse('OFF').get()}"
+                        "-DHUXERUI_ENABLE_PROFILING=${providers.gradleProperty('huxeruiProfiling').orElse('OFF').get()}",
+                        "-DMILO_ENABLE_FACTORY_MODE=${providers.gradleProperty('miloFactoryMode').orElse('ON').get()}"
             }
         }
 

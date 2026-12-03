@@ -8,8 +8,8 @@ endif ()
 
 project(milo_app VERSION 0.1.0 LANGUAGES NONE)
 
-# CI 防逆向开关：默认 OFF，发行版完全不编译 src/features/factory/ 且不定义 MILO_FACTORY_MODE
-option(MILO_ENABLE_FACTORY_MODE "Build hidden factory provisioning UI & commands" OFF)
+# 出厂配置开关：默认 ON，发行版如需裁剪可传入 -DMILO_ENABLE_FACTORY_MODE=OFF
+option(MILO_ENABLE_FACTORY_MODE "Build factory provisioning UI & commands" ON)
 option(MILO_BUILD_TESTS "Build C++ unit tests for BLE framing and device models" OFF)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
