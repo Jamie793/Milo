@@ -2,8 +2,12 @@
 #include <string>
 #include <string_view>
 
+#include "esp_attr.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -18,8 +22,101 @@
 namespace {
 
 constexpr const char *TAG = "MILO_MAIN";
+constexpr uint32_t FORCE_BLE_PROVISION_MAGIC = 0x4D494C4FU; // "MILO"
+constexpr uint32_t BOOT_HOLD_PROVISION_MS = 1000;
+constexpr uint32_t RUNTIME_LONG_PRESS_PROVISION_MS = 3000;
+constexpr uint32_t BUTTON_POLL_INTERVAL_MS = 30;
+constexpr uint32_t BUTTON_TASK_STACK_BYTES = 3072;
+constexpr uint32_t PROVISION_CHIME_FREQ_HZ = 1568; // G6 单声清脆长「叮」，区分于正常双音叮咚
+constexpr uint32_t PROVISION_CHIME_DURATION_MS = 220;
+constexpr uint32_t PROVISION_CHIME_TAIL_SILENCE_MS = 50;
+
+RTC_NOINIT_ATTR uint32_t s_force_ble_provision_magic;
 
 std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
+BSP::Button s_provision_button;
+
+[[nodiscard]] uint32_t monotonic_ms() noexcept
+{
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+[[nodiscard]] bool consume_force_ble_flag() noexcept
+{
+    const bool matched = (esp_reset_reason() == ESP_RST_SW) &&
+                         (s_force_ble_provision_magic == FORCE_BLE_PROVISION_MAGIC);
+    s_force_ble_provision_magic = 0;
+    return matched;
+}
+
+void play_provisioning_chime(const ConfigStore::RuntimeConfig &runtime_cfg) noexcept
+{
+    const uint8_t effective_vol =
+        (runtime_cfg.spk_volume > 0) ? runtime_cfg.spk_volume : BSP::SPEAKER_DEFAULT_VOLUME;
+    auto spk_cfg = BSP::default_speaker_config(TTS::DEFAULT_SAMPLE_RATE, effective_vol);
+    spk_cfg.software_gain = runtime_cfg.spk_gain;
+
+    BSP::Speaker speaker;
+    if (const auto status = speaker.init(spk_cfg); !BSP::is_ok(status)) {
+        ESP_LOGW(TAG, "Provision chime skipped, speaker init failed: %s", BSP::status_name(status));
+        return;
+    }
+
+    (void)speaker.play_tone(PROVISION_CHIME_FREQ_HZ, PROVISION_CHIME_DURATION_MS);
+    (void)speaker.play_silence(PROVISION_CHIME_TAIL_SILENCE_MS);
+    speaker.deinit();
+}
+
+[[nodiscard]] bool is_boot_hold_provisioning_requested() noexcept
+{
+    if (!s_provision_button.is_initialized() || !s_provision_button.is_pressed()) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Provision button (IO%d) held at boot, keep holding %lums to enter BLE config...",
+             s_provision_button.pin(),
+             static_cast<unsigned long>(BOOT_HOLD_PROVISION_MS));
+    const uint32_t start_ms = monotonic_ms();
+    while ((monotonic_ms() - start_ms) < BOOT_HOLD_PROVISION_MS) {
+        if (!s_provision_button.is_pressed()) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_INTERVAL_MS));
+    }
+    return true;
+}
+
+void provision_button_task([[maybe_unused]] void *arg)
+{
+    s_provision_button.reset();
+    while (true) {
+        if (s_provision_button.update(monotonic_ms()) == BSP::ButtonEvent::LongPress) {
+            ESP_LOGW(TAG, "Provision button (IO%d) long-pressed, rebooting into BLE config mode...",
+                     s_provision_button.pin());
+            s_force_ble_provision_magic = FORCE_BLE_PROVISION_MAGIC;
+            vTaskDelay(pdMS_TO_TICKS(50));
+            esp_restart();
+        }
+        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_INTERVAL_MS));
+    }
+}
+
+void start_provision_button_monitor() noexcept
+{
+    if (!s_provision_button.is_initialized()) {
+        return;
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(&provision_button_task,
+                                        "provision_btn",
+                                        BUTTON_TASK_STACK_BYTES,
+                                        nullptr,
+                                        3,
+                                        nullptr,
+                                        0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGW(TAG, "Failed to start provision button monitor task");
+    }
+}
 
 [[nodiscard]] std::unique_ptr<VoiceAssistant::Config> build_assistant_config(
     const ConfigStore::RuntimeConfig &runtime_cfg,
@@ -179,9 +276,12 @@ std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
     return "missing required config: " + missing;
 }
 
-void enter_ble_provisioning(uint32_t idle_timeout_sec, const char *reason)
+void enter_ble_provisioning(uint32_t idle_timeout_sec,
+                            const char *reason,
+                            const ConfigStore::RuntimeConfig &runtime_cfg)
 {
     ESP_LOGW(TAG, "Entering BLE GATT provisioning mode (%s)", reason);
+    play_provisioning_chime(runtime_cfg);
     if (const esp_err_t err = BleConfig::start({.idle_timeout_sec = idle_timeout_sec});
         err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start BLE provisioning: %s", esp_err_to_name(err));
@@ -200,13 +300,30 @@ extern "C" void app_main()
     ESP_ERROR_CHECK(ret);
     ESP_ERROR_CHECK(ConfigStore::init());
 
-    // 1. 未配网直接进入 BLE 配网模式（不尝试联网，持续广播等待配置）
-    if (!ConfigStore::is_provisioned()) {
-        enter_ble_provisioning(0, "device not provisioned");
-        return;
+    if (const auto status = s_provision_button.init(
+            BSP::default_provision_button_config(RUNTIME_LONG_PRESS_PROVISION_MS));
+        !BSP::is_ok(status)) {
+        ESP_LOGW(TAG, "Provision button init failed: %s", BSP::status_name(status));
     }
 
     const auto runtime_cfg = ConfigStore::load();
+
+    // 0. 运行期长按 BOOT 软重启触发或开机按住 BOOT 键，直接进入 BLE 配网模式
+    if (consume_force_ble_flag()) {
+        enter_ble_provisioning(0, "provision button long-press", runtime_cfg);
+        return;
+    }
+    if (is_boot_hold_provisioning_requested()) {
+        enter_ble_provisioning(0, "provision button held at boot", runtime_cfg);
+        return;
+    }
+
+    // 1. 未配网直接进入 BLE 配网模式（不尝试联网，持续广播等待配置）
+    if (!ConfigStore::is_provisioned()) {
+        enter_ble_provisioning(0, "device not provisioned", runtime_cfg);
+        return;
+    }
+
     const auto factory_cfg = ConfigStore::load_factory();
     ESP_LOGI(TAG, "Booting Milo (device_id=%s, hw_rev=%s, backend=%s)",
              factory_cfg.device_id.c_str(),
@@ -216,13 +333,14 @@ extern "C" void app_main()
     // 2. 校验运行所需的全部核心配置；任意必填项缺失均自动进入 BLE 配网模式
     if (const auto missing_reason = find_missing_config_reason(runtime_cfg);
         !missing_reason.empty()) {
-        enter_ble_provisioning(0, missing_reason.c_str());
+        enter_ble_provisioning(0, missing_reason.c_str(), runtime_cfg);
         return;
     }
 
     // 3. 尝试连接 Wi-Fi（失败则尝试备份；仍无法连网则自动进入 BLE 配网模式）
     if (!connect_with_fallback(runtime_cfg)) {
-        enter_ble_provisioning(BleConfig::DEFAULT_RETRY_TIMEOUT_SEC, "Wi-Fi connection failed");
+        enter_ble_provisioning(
+            BleConfig::DEFAULT_RETRY_TIMEOUT_SEC, "Wi-Fi connection failed", runtime_cfg);
         return;
     }
 
@@ -234,8 +352,14 @@ extern "C" void app_main()
     if (const auto err = s_assistant->start(*cfg); err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start VoiceAssistant: %s", esp_err_to_name(err));
         s_assistant.reset();
+        start_provision_button_monitor();
         return;
     }
 
-    ESP_LOGI(TAG, "Milo voice assistant is live! Say '你好米诺' / '米诺米诺' / '米诺' to wake.");
+    start_provision_button_monitor();
+    ESP_LOGI(TAG,
+             "Milo voice assistant is live! Say '你好米诺' / '米诺米诺' / '米诺' to wake "
+             "(hold IO%d for %lus to enter BLE config).",
+             s_provision_button.pin(),
+             static_cast<unsigned long>(RUNTIME_LONG_PRESS_PROVISION_MS / 1000U));
 }
