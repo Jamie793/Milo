@@ -102,7 +102,8 @@ public final class BleBridge {
 
     public static synchronized void init(Activity activity) {
         sInstance = new BleBridge(activity);
-        nativeAttachBridge(sInstance);
+        String filesDir = activity.getFilesDir() != null ? activity.getFilesDir().getAbsolutePath() : "";
+        nativeAttachBridge(sInstance, filesDir);
     }
 
     public static synchronized void onDestroy(Activity activity) {
@@ -135,7 +136,7 @@ public final class BleBridge {
         }
     }
 
-    private static native void nativeAttachBridge(BleBridge bridge);
+    private static native void nativeAttachBridge(BleBridge bridge, String filesDir);
     private static native void nativeOnScanResult(String[] ids, String[] names, int[] rssis);
     private static native void nativeOnNotifyChunk(byte[] chunk);
     private static native void nativeOnConnectionChanged(boolean connected, int mtu);
@@ -475,7 +476,7 @@ public final class BleBridge {
             return false;
         }
         try {
-            boolean done = connectLatch.await(12, TimeUnit.SECONDS);
+            boolean done = connectLatch.await(6, TimeUnit.SECONDS);
             if (!done || !connectSucceeded) {
                 disconnect();
                 return false;

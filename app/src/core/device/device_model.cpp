@@ -172,7 +172,9 @@ MiloRuntimeConfig parse_masked_config_json(std::string_view json)
     cfg.tts_api_key = extract_string(json, "tts_api_key");
     cfg.tts_api_key_set = extract_bool(json, "tts_api_key_set", !cfg.tts_api_key.empty());
     cfg.tts_model = extract_string(json, "tts_model");
+    cfg.tts_voice_prompt = extract_string(json, "tts_voice_prompt");
     cfg.tts_voice = extract_string(json, "tts_voice");
+    cfg.tts_optimize_text_preview = extract_bool(json, "tts_optimize_text_preview", false);
 
     cfg.llm_base_url = extract_string(json, "llm_base_url");
     cfg.llm_api_key = extract_string(json, "llm_api_key");
@@ -261,7 +263,13 @@ std::string build_diff_patch_json(const MiloRuntimeConfig &draft,
     put_str("tts_base_url", draft.tts_base_url, baseline.tts_base_url);
     put_secret("tts_api_key", draft.tts_api_key, baseline.tts_api_key);
     put_str("tts_model", draft.tts_model, baseline.tts_model);
+    put_str("tts_voice_prompt", draft.tts_voice_prompt, baseline.tts_voice_prompt);
     put_str("tts_voice", draft.tts_voice, baseline.tts_voice);
+    if (draft.tts_optimize_text_preview != baseline.tts_optimize_text_preview) {
+        append_comma();
+        oss << "\"tts_optimize_text_preview\":"
+            << (draft.tts_optimize_text_preview ? "true" : "false");
+    }
 
     put_str("llm_base_url", draft.llm_base_url, baseline.llm_base_url);
     put_secret("llm_api_key", draft.llm_api_key, baseline.llm_api_key);

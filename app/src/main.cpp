@@ -1,6 +1,8 @@
 #include <huxerui/huxerui.h>
 
+#include <cstdlib>
 #include <memory>
+#include <string>
 
 #ifdef __ANDROID__
 #include "core/ble/backends/android_ble_backend.hpp"
@@ -27,6 +29,22 @@ enum class Route {
     Factory,
 };
 
+std::string resolve_saved_devices_path()
+{
+#ifdef __ANDROID__
+    const std::string dir = Milo::Core::Ble::AndroidBleBackend::app_files_dir();
+    if (!dir.empty()) {
+        return dir + "/saved_devices.tsv";
+    }
+    return {};
+#else
+    if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
+        return std::string{home} + "/.local/share/milo_app/saved_devices.tsv";
+    }
+    return "/tmp/milo_app_saved_devices.tsv";
+#endif
+}
+
 Milo::Core::Device::AppEnvironment create_environment()
 {
 #ifdef __ANDROID__
@@ -36,7 +54,8 @@ Milo::Core::Device::AppEnvironment create_environment()
 #endif
     auto ble = std::make_shared<Milo::Core::Ble::BleService>(transport);
     auto dev_svc = std::make_shared<Milo::Core::Device::DeviceService>(ble);
-    auto store = std::make_shared<Milo::Core::Device::DeviceStore>(dev_svc);
+    auto store = std::make_shared<Milo::Core::Device::DeviceStore>(
+        dev_svc, resolve_saved_devices_path());
     return {.ble = std::move(ble), .device_store = std::move(store)};
 }
 
@@ -64,18 +83,28 @@ View render_factory_or_fallback(std::function<void()> on_back)
 View RootContent()
 {
     auto route = UseState(Route::Scan);
+    auto scan_notice = UseState(std::string{});
+
+    auto clear_notice = [scan_notice]() { scan_notice = std::string{}; };
+    auto go_config = [route, scan_notice]() {
+        scan_notice = std::string{};
+        route = Route::Config;
+    };
 
     switch (route.Get()) {
     case Route::Scan:
-        return Milo::Features::Scan::ScanPage([route]() { route = Route::Config; });
+        return Milo::Features::Scan::ScanPage(go_config, scan_notice.Get(), clear_notice);
     case Route::Config:
         return Milo::Features::Config::ConfigPage(
-            [route]() { route = Route::Scan; },
+            [route, scan_notice](std::string notice) {
+                scan_notice = std::move(notice);
+                route = Route::Scan;
+            },
             make_factory_opener([route]() { route = Route::Factory; }));
     case Route::Factory:
         return render_factory_or_fallback([route]() { route = Route::Config; });
     }
-    return Milo::Features::Scan::ScanPage([route]() { route = Route::Config; });
+    return Milo::Features::Scan::ScanPage(go_config, scan_notice.Get(), clear_notice);
 }
 
 [[huxerui::composable]]
@@ -96,3 +125,10 @@ const Application application{
         .minimum_size = Size{320.0F, 420.0F},
     }},
 };
+
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+int main()
+{
+    return huxerui::RunApplication();
+}
+#endif

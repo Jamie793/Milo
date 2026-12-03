@@ -27,6 +27,8 @@ public:
     void on_jni_notify_chunk(std::span<const uint8_t> bytes);
     void on_jni_connection_changed(bool connected, uint16_t mtu);
 
+    [[nodiscard]] static std::string app_files_dir();
+
 private:
     ScanCallback on_scan_;
     NotifyCallback on_notify_;

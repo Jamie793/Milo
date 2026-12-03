@@ -23,6 +23,14 @@ struct WifiAp {
     bool operator==(const WifiAp &) const = default;
 };
 
+struct SavedDevice {
+    std::string id;        // BLE MAC / remote_id
+    std::string name;      // BLE 广播名（如 Milo-2233）
+    std::string device_id; // 设备身份 ID（如 Milo_112233）
+
+    bool operator==(const SavedDevice &) const = default;
+};
+
 struct MiloRuntimeConfig {
     bool provisioned = false;
 
@@ -44,7 +52,9 @@ struct MiloRuntimeConfig {
     std::string tts_api_key;
     bool tts_api_key_set = false;
     std::string tts_model;
+    std::string tts_voice_prompt;
     std::string tts_voice;
+    bool tts_optimize_text_preview = false;
 
     std::string llm_base_url;
     std::string llm_api_key;

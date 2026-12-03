@@ -28,6 +28,7 @@ struct JniBridgeState {
     jmethodID m_read_dev_info = nullptr;
     jmethodID m_write_chunk = nullptr;
     AndroidBleBackend *active_backend = nullptr;
+    std::string files_dir;
 };
 
 JniBridgeState s_jni;
@@ -284,13 +285,26 @@ void AndroidBleBackend::on_jni_connection_changed(bool connected, uint16_t mtu)
     }
 }
 
+std::string AndroidBleBackend::app_files_dir()
+{
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> lock(s_jni.mtx);
+    return s_jni.files_dir;
+#else
+    return {};
+#endif
+}
+
 } // namespace Milo::Core::Ble
 
 #ifdef __ANDROID__
 extern "C" {
 
 JNIEXPORT void JNICALL
-Java_com_milo_app_BleBridge_nativeAttachBridge(JNIEnv *env, jclass /*clazz*/, jobject bridge)
+Java_com_milo_app_BleBridge_nativeAttachBridge(JNIEnv *env,
+                                               jclass /*clazz*/,
+                                               jobject bridge,
+                                               jstring files_dir)
 {
     using namespace Milo::Core::Ble;
     std::lock_guard<std::mutex> lock(s_jni.mtx);
@@ -300,6 +314,7 @@ Java_com_milo_app_BleBridge_nativeAttachBridge(JNIEnv *env, jclass /*clazz*/, jo
         s_jni.bridge_obj = nullptr;
     }
     s_jni.bridge_obj = env->NewGlobalRef(bridge);
+    s_jni.files_dir = jstring_to_utf8(env, files_dir);
     jclass cls = env->GetObjectClass(bridge);
     s_jni.m_start_scan = env->GetMethodID(cls, "startScan", "()Z");
     s_jni.m_stop_scan = env->GetMethodID(cls, "stopScan", "()V");
