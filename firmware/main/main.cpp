@@ -24,7 +24,7 @@ namespace {
 constexpr const char *TAG = "MILO_MAIN";
 constexpr uint32_t FORCE_BLE_PROVISION_MAGIC = 0x4D494C4FU; // "MILO"
 constexpr uint32_t BOOT_HOLD_PROVISION_MS = 1000;
-constexpr uint32_t RUNTIME_LONG_PRESS_PROVISION_MS = 3000;
+constexpr uint32_t RUNTIME_LONG_PRESS_PROVISION_MS = 1000;
 constexpr uint32_t BUTTON_POLL_INTERVAL_MS = 30;
 constexpr uint32_t BUTTON_TASK_STACK_BYTES = 3072;
 constexpr uint32_t PROVISION_CHIME_FREQ_HZ = 1568; // G6 单声清脆长「叮」，区分于正常双音叮咚
@@ -172,13 +172,29 @@ void start_provision_button_monitor() noexcept
     cfg.astrbot.token = runtime_cfg.ab_token;
     cfg.astrbot.timeout_ms = 60000;
 
-    // 6. 流式 TTS（并发接收 LLM 分句并流式推送至 PSRAM 播放缓冲）
-    cfg.tts.base_url = runtime_cfg.tts_base_url;
+    // 6. 流式 TTS（仅支持小米 MiMo-V2.5-TTS / VoiceDesign）
+    cfg.tts.base_url = runtime_cfg.tts_base_url.empty()
+                           ? "https://api.xiaomimimo.com/v1"
+                           : runtime_cfg.tts_base_url;
     cfg.tts.api_key = runtime_cfg.tts_api_key;
-    cfg.tts.model = runtime_cfg.tts_model;
+    cfg.tts.model = runtime_cfg.tts_model.empty()
+                        ? std::string{TTS::DEFAULT_MODEL}
+                        : runtime_cfg.tts_model;
     cfg.tts.api_mode = TTS::ApiMode::ChatCompletions;
-    cfg.tts.voice_prompt = std::string{Milo::TTS_VOICE_DESIGN_PROMPT};
-    cfg.tts.voice = runtime_cfg.tts_voice;
+    const bool is_voice_design =
+        cfg.tts.model.find("voicedesign") != std::string::npos ||
+        cfg.tts.model.find("VoiceDesign") != std::string::npos;
+    if (is_voice_design) {
+        cfg.tts.voice_prompt = runtime_cfg.tts_voice_prompt.empty()
+                                   ? std::string{Milo::TTS_VOICE_DESIGN_PROMPT}
+                                   : runtime_cfg.tts_voice_prompt;
+        cfg.tts.voice.clear();
+        cfg.tts.optimize_text_preview = runtime_cfg.tts_optimize_text_preview;
+    } else {
+        cfg.tts.voice_prompt = runtime_cfg.tts_voice_prompt;
+        cfg.tts.voice = runtime_cfg.tts_voice.empty() ? "mimo_default" : runtime_cfg.tts_voice;
+        cfg.tts.optimize_text_preview.reset();
+    }
     cfg.tts.audio_format = std::string{TTS::AudioFormat::PCM16};
     cfg.tts.timeout_ms = 60000;
 

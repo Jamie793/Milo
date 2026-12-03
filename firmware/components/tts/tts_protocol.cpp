@@ -299,12 +299,15 @@ esp_err_t build_chat_request_body(const Config &config,
     if (!cJSON_AddStringToObject(audio_obj, "format", std::string{audio_format}.c_str())) {
         return ESP_ERR_NO_MEM;
     }
-    if (!voice.empty()) {
+    const bool is_voice_design_model =
+        model.find("voicedesign") != std::string_view::npos ||
+        model.find("VoiceDesign") != std::string_view::npos;
+    if (!voice.empty() && !is_voice_design_model) {
         if (!cJSON_AddStringToObject(audio_obj, "voice", std::string{voice}.c_str())) {
             return ESP_ERR_NO_MEM;
         }
     }
-    if (optimize_text_preview) {
+    if (optimize_text_preview && is_voice_design_model) {
         if (!cJSON_AddBoolToObject(audio_obj, "optimize_text_preview", *optimize_text_preview)) {
             return ESP_ERR_NO_MEM;
         }

@@ -32,7 +32,11 @@ constexpr const char *KEY_STT_MODEL = "stt_model";
 constexpr const char *KEY_TTS_BASE_URL = "tts_base_url";
 constexpr const char *KEY_TTS_API_KEY = "tts_api_key";
 constexpr const char *KEY_TTS_MODEL = "tts_model";
+constexpr const char *KEY_TTS_VOICE_PROMPT = "tts_vprompt";
 constexpr const char *KEY_TTS_VOICE = "tts_voice";
+constexpr const char *KEY_TTS_OPTIMIZE_TEXT = "tts_opt_txt";
+constexpr const char *JSON_KEY_TTS_VOICE_PROMPT = "tts_voice_prompt";
+constexpr const char *JSON_KEY_TTS_OPTIMIZE_TEXT = "tts_optimize_text_preview";
 constexpr const char *KEY_LLM_BASE_URL = "llm_base_url";
 constexpr const char *KEY_LLM_API_KEY = "llm_api_key";
 constexpr const char *KEY_LLM_MODEL = "llm_model";
@@ -249,7 +253,9 @@ RuntimeConfig load()
     cfg.tts_base_url = read_nvs_str(nvs.get(), KEY_TTS_BASE_URL);
     cfg.tts_api_key = read_nvs_str(nvs.get(), KEY_TTS_API_KEY);
     cfg.tts_model = read_nvs_str(nvs.get(), KEY_TTS_MODEL);
+    cfg.tts_voice_prompt = read_nvs_str(nvs.get(), KEY_TTS_VOICE_PROMPT);
     cfg.tts_voice = read_nvs_str(nvs.get(), KEY_TTS_VOICE);
+    cfg.tts_optimize_text_preview = read_nvs_bool(nvs.get(), KEY_TTS_OPTIMIZE_TEXT, false);
 
     cfg.llm_base_url = read_nvs_str(nvs.get(), KEY_LLM_BASE_URL);
     cfg.llm_api_key = read_nvs_str(nvs.get(), KEY_LLM_API_KEY);
@@ -301,6 +307,35 @@ esp_err_t apply_json_patch(std::string_view json_str, std::string &err_out)
         if (const esp_err_t err = write_str_if_present(
                 nvs.get(), root.get(), field.key, field.skip_if_empty, err_out);
             err != ESP_OK) {
+            return err;
+        }
+    }
+
+    if (const cJSON *item = cJSON_GetObjectItemCaseSensitive(root.get(), JSON_KEY_TTS_VOICE_PROMPT);
+        item) {
+        if (!cJSON_IsString(item) || !item->valuestring) {
+            err_out = "field 'tts_voice_prompt' must be a string";
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (const esp_err_t err = nvs_set_str(nvs.get(), KEY_TTS_VOICE_PROMPT, item->valuestring);
+            err != ESP_OK) {
+            err_out = std::string{"failed to save 'tts_voice_prompt': "} + esp_err_to_name(err);
+            return err;
+        }
+    }
+
+    if (const cJSON *item =
+            cJSON_GetObjectItemCaseSensitive(root.get(), JSON_KEY_TTS_OPTIMIZE_TEXT);
+        item) {
+        if (!cJSON_IsBool(item)) {
+            err_out = "field 'tts_optimize_text_preview' must be a boolean";
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (const esp_err_t err = nvs_set_u8(
+                nvs.get(), KEY_TTS_OPTIMIZE_TEXT, cJSON_IsTrue(item) ? 1 : 0);
+            err != ESP_OK) {
+            err_out = std::string{"failed to save 'tts_optimize_text_preview': "} +
+                      esp_err_to_name(err);
             return err;
         }
     }
@@ -390,7 +425,10 @@ std::string export_masked_json(const RuntimeConfig &cfg)
     cJSON_AddStringToObject(root.get(), KEY_TTS_API_KEY, cfg.tts_api_key.c_str());
     cJSON_AddBoolToObject(root.get(), "tts_api_key_set", !cfg.tts_api_key.empty());
     cJSON_AddStringToObject(root.get(), KEY_TTS_MODEL, cfg.tts_model.c_str());
+    cJSON_AddStringToObject(root.get(), JSON_KEY_TTS_VOICE_PROMPT, cfg.tts_voice_prompt.c_str());
     cJSON_AddStringToObject(root.get(), KEY_TTS_VOICE, cfg.tts_voice.c_str());
+    cJSON_AddBoolToObject(
+        root.get(), JSON_KEY_TTS_OPTIMIZE_TEXT, cfg.tts_optimize_text_preview);
 
     cJSON_AddStringToObject(root.get(), KEY_LLM_BASE_URL, cfg.llm_base_url.c_str());
     cJSON_AddStringToObject(root.get(), KEY_LLM_API_KEY, cfg.llm_api_key.c_str());

@@ -34,7 +34,9 @@ struct RuntimeConfig {
     std::string tts_base_url;
     std::string tts_api_key;
     std::string tts_model;
+    std::string tts_voice_prompt;
     std::string tts_voice;
+    bool tts_optimize_text_preview = false;
 
     std::string llm_base_url;
     std::string llm_api_key;
