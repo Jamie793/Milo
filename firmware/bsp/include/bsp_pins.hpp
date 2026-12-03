@@ -17,4 +17,8 @@ inline constexpr PinId SPEAKER_WS = 16;       // LRC / LRCLK
 inline constexpr PinId SPEAKER_DOUT = 17;     // DIN (MCU DOUT -> MAX98357A DIN)
 inline constexpr PinId SPEAKER_SD = PIN_NONE; // 可选 SD 关断脚，未接则保持 PIN_NONE
 
+// 配网按键管脚定义（默认复用板载 BOOT 键 GPIO0，低电平有效；后续换管脚仅改此处）
+inline constexpr PinId PROVISION_BUTTON = 0;
+inline constexpr bool PROVISION_BUTTON_ACTIVE_LOW = true;
+
 } // namespace BSP::Pins

@@ -1,4 +1,5 @@
 add_library(milo_bsp STATIC
+    bsp_button.cpp
     bsp_mic.cpp
     bsp_speaker.cpp
 )

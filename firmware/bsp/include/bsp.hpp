@@ -2,12 +2,21 @@
 
 #include <cstdint>
 
+#include "bsp_button.hpp"
 #include "bsp_mic.hpp"
 #include "bsp_pins.hpp"
 #include "bsp_speaker.hpp"
 #include "bsp_types.hpp"
 
 namespace BSP {
+
+[[nodiscard]] constexpr ButtonConfig default_provision_button_config(
+    uint32_t long_press_ms = BUTTON_DEFAULT_LONG_PRESS_MS) noexcept
+{
+    return ButtonConfig{
+        .long_press_ms = long_press_ms,
+    };
+}
 
 [[nodiscard]] constexpr MicConfig default_mic_config(
     uint32_t sample_rate = MIC_DEFAULT_SAMPLE_RATE) noexcept
