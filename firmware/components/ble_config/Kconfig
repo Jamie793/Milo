@@ -1,0 +1,7 @@
+menu "Milo BLE Configuration"
+    config MILO_FACTORY_KEY
+        string "Factory provisioning secret key"
+        default "milo-factory-2026"
+        help
+            Secret key required by hidden factory commands (get_factory / set_factory).
+endmenu
