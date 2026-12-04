@@ -62,6 +62,7 @@ View ConfigPage(std::function<void(std::string notice)> on_back,
 {
     const auto &env = UseEnvironment<Core::Device::AppEnvironment>();
     const auto tasks = UseTaskScope();
+    const auto dialogs = UseDialog();
     static const Core::Device::DeviceState empty_state;
     const auto& initial = env.device_store ? env.device_store->state() : empty_state;
 
@@ -70,6 +71,7 @@ View ConfigPage(std::function<void(std::string notice)> on_back,
     auto wifi_pass = UseState(TextEditingValue::FromText(initial.config.wifi_pass));
     auto scanned_aps = UseState(std::vector<Core::Device::WifiAp>{});
     auto scanning_wifi = UseState(false);
+    auto resetting = UseState(false);
 
     auto use_astrbot = UseState(initial.config.use_astrbot);
     auto ab_ws_url = UseState(TextEditingValue::FromText(initial.config.ab_ws_url));
@@ -502,18 +504,50 @@ View ConfigPage(std::function<void(std::string notice)> on_back,
                 Column{
                     Text("清空用户网络与接口配置并重新进入蓝牙配网模式（保留出厂信息）。")
                         .With(Foreground(Core::Theme::TEXT_SECONDARY)),
-                    Button("重置用户配置")
-                        .OnClick([env, on_back, status_msg, is_error]() {
-                            if (env.device_store && env.device_store->reset_config(true)) {
-                                if (on_back) {
-                                    on_back("用户配置已重置，米诺正在重启进入配网模式。");
-                                }
-                            } else {
-                                is_error = true;
-                                status_msg = "重置失败";
+                    Button(resetting.Get() ? "正在重置…" : "重置用户配置")
+                        .OnClick([dialogs, tasks, store = env.device_store, on_back, status_msg,
+                                  is_error, resetting]() {
+                            if (resetting.Get()) {
+                                return;
                             }
+                            dialogs.Show(
+                                "确认重置用户配置？",
+                                "将清空 Wi-Fi 与全部语音/模型配置，并重启米诺进入蓝牙配网模式（保留出厂信息）。",
+                                "确认重置",
+                                "取消",
+                                [tasks, store, on_back, status_msg, is_error, resetting]() {
+                                    if (resetting.Get()) {
+                                        return;
+                                    }
+                                    if (!store) {
+                                        is_error = true;
+                                        status_msg = "重置失败";
+                                        return;
+                                    }
+                                    resetting = true;
+                                    is_error = false;
+                                    status_msg = "正在重置用户配置…";
+                                    tasks.Launch([store, on_back, status_msg, is_error,
+                                                  resetting]() -> Task<void> {
+                                        const bool ok = co_await RunWorker([store]() {
+                                            return store->reset_config(true);
+                                        });
+                                        resetting = false;
+                                        if (ok) {
+                                            if (on_back) {
+                                                on_back("用户配置已重置，米诺正在重启进入配网模式。");
+                                            }
+                                        } else {
+                                            is_error = true;
+                                            status_msg = store->last_error().empty()
+                                                ? "重置失败"
+                                                : store->last_error();
+                                        }
+                                    });
+                                });
                         })
                         .With(
+                            Enabled{!resetting.Get()},
                             Frame{.min_height = 44.0F},
                             Background(Core::Theme::DANGER_SOFT),
                             Foreground(Core::Theme::DANGER),
