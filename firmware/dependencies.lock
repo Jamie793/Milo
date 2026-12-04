@@ -112,6 +112,6 @@ direct_dependencies:
 - espressif/cjson
 - espressif/esp-sr
 - espressif/esp_websocket_client
-manifest_hash: 96364159dfb27f68d8c267c8b5db6cd8969aa88d3ccafa4b64fe9fc034b9fab3
+manifest_hash: 3bafb9a2322111e0855dbf25de95b3c2c227bbf46a80edc5730d870c01e49d09
 target: esp32s3
 version: 3.0.0

@@ -1,0 +1,4 @@
+[submodule "firmware/third_party/lvgl"]
+	path = firmware/third_party/lvgl
+	url = https://github.com/lvgl/lvgl.git
+	branch = v9.6.0

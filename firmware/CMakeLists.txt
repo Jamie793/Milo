@@ -2,5 +2,11 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.22)
 
+set(EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/third_party")
+file(MAKE_DIRECTORY
+    "${CMAKE_CURRENT_LIST_DIR}/third_party/lvgl/examples"
+    "${CMAKE_CURRENT_LIST_DIR}/third_party/lvgl/demos"
+)
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(Milo)
