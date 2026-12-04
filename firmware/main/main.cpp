@@ -34,7 +34,19 @@ constexpr uint32_t PROVISION_CHIME_TAIL_SILENCE_MS = 50;
 RTC_NOINIT_ATTR uint32_t s_force_ble_provision_magic;
 
 std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
+std::unique_ptr<BSP::Display> s_display;
 BSP::Button s_provision_button;
+
+void init_display()
+{
+    s_display = std::make_unique<BSP::Display>();
+    if (const auto status = s_display->init(BSP::default_display_config()); !BSP::is_ok(status)) {
+        ESP_LOGW(TAG, "Display init failed: %s", BSP::status_name(status));
+        s_display.reset();
+        return;
+    }
+    s_display->show_demo_screen();
+}
 
 [[nodiscard]] uint32_t monotonic_ms() noexcept
 {
@@ -321,6 +333,8 @@ extern "C" void app_main()
         !BSP::is_ok(status)) {
         ESP_LOGW(TAG, "Provision button init failed: %s", BSP::status_name(status));
     }
+
+    init_display();
 
     const auto runtime_cfg = ConfigStore::load();
 
