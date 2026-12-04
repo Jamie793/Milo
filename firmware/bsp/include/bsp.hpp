@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "bsp_button.hpp"
+#include "bsp_display.hpp"
 #include "bsp_mic.hpp"
 #include "bsp_pins.hpp"
 #include "bsp_speaker.hpp"
@@ -33,6 +34,16 @@ namespace BSP {
     return SpeakerConfig{
         .sample_rate = sample_rate,
         .volume = volume,
+    };
+}
+
+[[nodiscard]] constexpr DisplayConfig default_display_config(
+    DisplayRotation rotation = DisplayRotation::Deg0,
+    uint8_t brightness = DISPLAY_DEFAULT_BRIGHTNESS) noexcept
+{
+    return DisplayConfig{
+        .rotation = rotation,
+        .initial_brightness = brightness,
     };
 }
 
