@@ -1,3 +1,4 @@
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@
 #include "ble_config.hpp"
 #include "bsp.hpp"
 #include "config_store.hpp"
+#include "milo_ui.hpp"
 #include "system_prompt.hpp"
 #include "voice_assistant.hpp"
 #include "wifi.hpp"
@@ -35,7 +37,13 @@ RTC_NOINIT_ATTR uint32_t s_force_ble_provision_magic;
 
 std::unique_ptr<VoiceAssistant::Assistant> s_assistant;
 std::unique_ptr<BSP::Display> s_display;
+std::unique_ptr<UI::App> s_ui;
 BSP::Button s_provision_button;
+std::atomic<bool> s_reloading_runtime{false};
+std::atomic<bool> s_provision_btn_monitor_started{false};
+
+void trigger_live_config_reload() noexcept;
+void trigger_live_config_reset() noexcept;
 
 void init_display()
 {
@@ -45,7 +53,13 @@ void init_display()
         s_display.reset();
         return;
     }
-    s_display->show_demo_screen();
+    s_ui = std::make_unique<UI::App>(
+        *s_display,
+        UI::AppCallbacks{
+            .on_config_saved = []() { trigger_live_config_reload(); },
+            .on_config_reset = []() { trigger_live_config_reset(); },
+        });
+    s_ui->show_home("正在启动…", "启动中");
 }
 
 [[nodiscard]] uint32_t monotonic_ms() noexcept
@@ -115,7 +129,7 @@ void provision_button_task([[maybe_unused]] void *arg)
 
 void start_provision_button_monitor() noexcept
 {
-    if (!s_provision_button.is_initialized()) {
+    if (!s_provision_button.is_initialized() || s_provision_btn_monitor_started.exchange(true)) {
         return;
     }
     if (xTaskCreatePinnedToCoreWithCaps(&provision_button_task,
@@ -126,6 +140,7 @@ void start_provision_button_monitor() noexcept
                                         nullptr,
                                         0,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        s_provision_btn_monitor_started.store(false);
         ESP_LOGW(TAG, "Failed to start provision button monitor task");
     }
 }
@@ -309,10 +324,133 @@ void enter_ble_provisioning(uint32_t idle_timeout_sec,
                             const ConfigStore::RuntimeConfig &runtime_cfg)
 {
     ESP_LOGW(TAG, "Entering BLE GATT provisioning mode (%s)", reason);
+    if (s_ui) {
+        s_ui->show_config(false);
+    }
     play_provisioning_chime(runtime_cfg);
     if (const esp_err_t err = BleConfig::start({.idle_timeout_sec = idle_timeout_sec});
         err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start BLE provisioning: %s", esp_err_to_name(err));
+    }
+}
+
+void live_config_reload_task([[maybe_unused]] void *arg)
+{
+    ESP_LOGI(TAG, "Applying saved configuration live without reboot...");
+
+    if (s_assistant) {
+        s_assistant->stop();
+        s_assistant.reset();
+    }
+    if (BleConfig::is_running()) {
+        BleConfig::stop();
+    }
+    BleConfig::release_bt_memory();
+
+    const auto runtime_cfg = ConfigStore::load();
+    const auto factory_cfg = ConfigStore::load_factory();
+
+    if (const auto missing = find_missing_config_reason(runtime_cfg); !missing.empty()) {
+        ESP_LOGW(TAG, "Live reload aborted: %s", missing.c_str());
+        if (s_ui) {
+            s_ui->show_config(false, "配置不完整，请补全必填项", true);
+        }
+        s_reloading_runtime.store(false, std::memory_order_release);
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    if (s_ui) {
+        s_ui->show_home("正在连接网络…", "连网中");
+    }
+    if (!connect_with_fallback(runtime_cfg)) {
+        ESP_LOGW(TAG, "Live reload Wi-Fi connection failed");
+        if (s_ui) {
+            s_ui->show_config(false, "Wi-Fi 连接失败，请检查名称或密码", true);
+        }
+        s_reloading_runtime.store(false, std::memory_order_release);
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    if (s_ui) {
+        s_ui->set_home_status("正在启动语音助手…", "启动中");
+    }
+    const auto cfg = build_assistant_config(runtime_cfg, factory_cfg);
+    s_assistant = std::make_unique<VoiceAssistant::Assistant>();
+    if (const auto err = s_assistant->start(*cfg); err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to restart VoiceAssistant: %s", esp_err_to_name(err));
+        s_assistant.reset();
+        if (s_ui) {
+            s_ui->set_home_status("语音助手启动失败", "离线");
+        }
+    } else {
+        ESP_LOGI(TAG, "Live configuration reload succeeded, Milo voice assistant is live!");
+        if (s_ui) {
+            s_ui->set_home_status("语音助手已就绪", "在线");
+        }
+    }
+
+    start_provision_button_monitor();
+    s_reloading_runtime.store(false, std::memory_order_release);
+    vTaskDelete(nullptr);
+}
+
+void live_config_reset_task([[maybe_unused]] void *arg)
+{
+    ESP_LOGI(TAG, "Resetting runtime state locally without Bluetooth/reboot...");
+    if (s_assistant) {
+        s_assistant->stop();
+        s_assistant.reset();
+    }
+    WiFi::disconnect();
+    if (s_ui) {
+        s_ui->show_config(false, "用户配置已重置，请重新配置网络与接口。", false);
+    }
+    s_reloading_runtime.store(false, std::memory_order_release);
+    vTaskDelete(nullptr);
+}
+
+void trigger_live_config_reset() noexcept
+{
+    if (s_reloading_runtime.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (xTaskCreatePinnedToCore(&live_config_reset_task,
+                                "milo_reset",
+                                6144,
+                                nullptr,
+                                4,
+                                nullptr,
+                                0) != pdPASS) {
+        s_reloading_runtime.store(false, std::memory_order_release);
+        ESP_LOGE(TAG, "Failed to start live config reset task");
+    }
+}
+
+void trigger_live_config_reload() noexcept
+{
+    if (s_reloading_runtime.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    auto create_reload_task = []() noexcept {
+        return xTaskCreatePinnedToCore(
+                   &live_config_reload_task, "milo_reload", 8192, nullptr, 4, nullptr, 0) == pdPASS;
+    };
+    if (!create_reload_task()) {
+        if (BleConfig::is_running()) {
+            ESP_LOGW(TAG, "Internal SRAM low, releasing BLE memory before starting reload task");
+            BleConfig::stop();
+            BleConfig::release_bt_memory();
+            if (create_reload_task()) {
+                return;
+            }
+        }
+        s_reloading_runtime.store(false, std::memory_order_release);
+        ESP_LOGE(TAG,
+                 "Failed to start live config reload task (free_internal=%u)",
+                 static_cast<unsigned>(
+                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
     }
 }
 
@@ -368,6 +506,9 @@ extern "C" void app_main()
     }
 
     // 3. 尝试连接 Wi-Fi（失败则尝试备份；仍无法连网则自动进入 BLE 配网模式）
+    if (s_ui) {
+        s_ui->set_home_status("正在连接网络…", "连网中");
+    }
     if (!connect_with_fallback(runtime_cfg)) {
         enter_ble_provisioning(
             BleConfig::DEFAULT_RETRY_TIMEOUT_SEC, "Wi-Fi connection failed", runtime_cfg);
@@ -377,15 +518,24 @@ extern "C" void app_main()
     // 4. 正常语音模式：彻底释放未使用的蓝牙内存，保障语音流与内部 SRAM
     BleConfig::release_bt_memory();
 
+    if (s_ui) {
+        s_ui->set_home_status("正在启动语音助手…", "启动中");
+    }
     const auto cfg = build_assistant_config(runtime_cfg, factory_cfg);
     s_assistant = std::make_unique<VoiceAssistant::Assistant>();
     if (const auto err = s_assistant->start(*cfg); err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start VoiceAssistant: %s", esp_err_to_name(err));
         s_assistant.reset();
+        if (s_ui) {
+            s_ui->set_home_status("语音助手启动失败", "离线");
+        }
         start_provision_button_monitor();
         return;
     }
 
+    if (s_ui) {
+        s_ui->set_home_status("语音助手已就绪", "在线");
+    }
     start_provision_button_monitor();
     ESP_LOGI(TAG,
              "Milo voice assistant is live! Say '你好米诺' / '米诺米诺' / '米诺' to wake "
