@@ -11,10 +11,10 @@
 
 namespace BSP {
 
-inline constexpr uint32_t DISPLAY_DEFAULT_PCLK_HZ = 8'000'000;
-inline constexpr uint16_t DISPLAY_DEFAULT_DRAW_BUF_LINES = 0; // 0 = 自动按整屏高度分配（全屏双缓冲 300KB x 2）
+inline constexpr uint32_t DISPLAY_DEFAULT_PCLK_HZ = 40'000'000; // ESP32-S3 8080 硬件最大写时钟 (80MHz / 2 = 40MHz，整屏纯传输 ~7.7ms)
+inline constexpr uint16_t DISPLAY_DEFAULT_DRAW_BUF_LINES = 24;  // 24 行内部 DMA SRAM 双缓冲 (15KB x 2 = 30KB，整屏 20 块)
 inline constexpr uint32_t DISPLAY_DEFAULT_TOUCH_I2C_HZ = 400'000;
-inline constexpr uint32_t DISPLAY_DEFAULT_TASK_STACK_BYTES = 8192;
+inline constexpr uint32_t DISPLAY_DEFAULT_TASK_STACK_BYTES = 9216;
 inline constexpr int DISPLAY_DEFAULT_TASK_PRIORITY = 4;
 inline constexpr int DISPLAY_DEFAULT_TASK_CORE = 1;
 inline constexpr uint8_t DISPLAY_DEFAULT_BRIGHTNESS = 80;
@@ -40,7 +40,7 @@ struct DisplayConfig {
 
     uint16_t draw_buf_lines = DISPLAY_DEFAULT_DRAW_BUF_LINES;
     bool double_buffer = true;
-    bool draw_buf_in_psram = true;
+    bool draw_buf_in_psram = false;
 
     std::array<PinId, 8> data_pins = {
         Pins::LCD_DB0,

@@ -83,8 +83,10 @@ constexpr uint8_t FT6336U_REG_TD_STATUS = 0x02;
 constexpr uint8_t FT6336U_REG_CHIP_ID = 0xA3;
 constexpr uint8_t FT6336U_REG_VENDOR_ID = 0xA8;
 
-constexpr uint32_t LVGL_MIN_DELAY_MS = 5;
-constexpr uint32_t LVGL_MAX_DELAY_MS = 50;
+constexpr uint32_t LVGL_MIN_DELAY_MS = 1;
+constexpr uint32_t LVGL_MAX_DELAY_MS = 15;
+constexpr uint32_t LVGL_REFR_PERIOD_MS = 15;
+constexpr uint32_t LVGL_INDEV_PERIOD_MS = 10;
 
 struct InitCmd {
     uint8_t cmd;
@@ -224,6 +226,16 @@ struct Display::Impl {
     TaskHandle_t task_handle = nullptr;
     std::atomic<bool> stop_requested{false};
     std::atomic<uint32_t> flush_count{0};
+    // Lightweight perf counters (accessed only from lvgl_task)
+    int64_t perf_window_start_us = 0;
+    uint32_t perf_frames = 0;
+    uint32_t perf_flushes = 0;
+    uint64_t perf_pixels = 0;
+    uint64_t perf_flush_cb_us = 0;
+    uint64_t perf_handler_us = 0;
+    uint32_t perf_handler_max_us = 0;
+    uint32_t perf_touch_reads = 0;
+    uint64_t perf_touch_us = 0;
     bool initialized = false;
 
     [[nodiscard]] Status init_lcd_panel() noexcept
@@ -438,12 +450,21 @@ struct Display::Impl {
             lv_display_flush_ready(disp);
             return;
         }
+        const int64_t t0 = esp_timer_get_time();
         const uint32_t count = self->flush_count.fetch_add(1, std::memory_order_relaxed);
         const Status st = self->draw_bitmap(static_cast<uint16_t>(area->x1),
                                             static_cast<uint16_t>(area->y1),
                                             static_cast<uint16_t>(area->x2),
                                             static_cast<uint16_t>(area->y2),
                                             px_map);
+        const int64_t dt_us = esp_timer_get_time() - t0;
+        self->perf_flushes++;
+        self->perf_pixels += static_cast<uint64_t>(area->x2 - area->x1 + 1) *
+                             static_cast<uint64_t>(area->y2 - area->y1 + 1);
+        self->perf_flush_cb_us += static_cast<uint64_t>(dt_us > 0 ? dt_us : 0);
+        if (lv_display_flush_is_last(disp)) {
+            self->perf_frames++;
+        }
         if (count == 0) {
             HAL::log_printf(HAL::LogLevel::Info,
                             TAG,
@@ -466,7 +487,11 @@ struct Display::Impl {
             data->state = LV_INDEV_STATE_RELEASED;
             return;
         }
+        const int64_t t0 = esp_timer_get_time();
         const auto pt = self->read_touch();
+        const int64_t dt_us = esp_timer_get_time() - t0;
+        self->perf_touch_reads++;
+        self->perf_touch_us += static_cast<uint64_t>(dt_us > 0 ? dt_us : 0);
         if (pt.pressed) {
             data->point.x = pt.x;
             data->point.y = pt.y;
@@ -479,10 +504,65 @@ struct Display::Impl {
     static void lvgl_task(void *arg)
     {
         auto *self = static_cast<Impl *>(arg);
+        self->perf_window_start_us = esp_timer_get_time();
         while (!self->stop_requested.load(std::memory_order_acquire)) {
             uint32_t delay_ms = LVGL_MAX_DELAY_MS;
             if (xSemaphoreTakeRecursive(self->mutex, portMAX_DELAY) == pdTRUE) {
+                const uint32_t flushes_before = self->perf_flushes;
+                const int64_t t0 = esp_timer_get_time();
                 delay_ms = lv_timer_handler();
+                const int64_t dt_us = esp_timer_get_time() - t0;
+                if (self->perf_flushes > flushes_before && dt_us > 0) {
+                    const auto u = static_cast<uint32_t>(dt_us);
+                    self->perf_handler_us += u;
+                    if (u > self->perf_handler_max_us) {
+                        self->perf_handler_max_us = u;
+                    }
+                }
+                const int64_t now_us = esp_timer_get_time();
+                if (now_us - self->perf_window_start_us >= 2'000'000) {
+                    if (self->perf_frames > 0) {
+                        const uint32_t elapsed_ms =
+                            static_cast<uint32_t>((now_us - self->perf_window_start_us) / 1000);
+                        const uint32_t fps_x10 =
+                            elapsed_ms > 0 ? (self->perf_frames * 10000U) / elapsed_ms : 0U;
+                        const uint32_t avg_frame_ms =
+                            static_cast<uint32_t>(self->perf_handler_us / self->perf_frames / 1000U);
+                        const uint32_t max_frame_ms = self->perf_handler_max_us / 1000U;
+                        const uint32_t avg_flush_us =
+                            self->perf_flushes > 0
+                                ? static_cast<uint32_t>(self->perf_flush_cb_us / self->perf_flushes)
+                                : 0U;
+                        const uint32_t avg_touch_us =
+                            self->perf_touch_reads > 0
+                                ? static_cast<uint32_t>(self->perf_touch_us / self->perf_touch_reads)
+                                : 0U;
+                        HAL::log_printf(
+                            HAL::LogLevel::Info,
+                            TAG,
+                            "Perf: %u.%u FPS | frames=%u flushes=%u px/f=%u | frame_avg=%ums max=%ums | flush_cb=%uus touch=%uus | free_int=%u",
+                            static_cast<unsigned>(fps_x10 / 10U),
+                            static_cast<unsigned>(fps_x10 % 10U),
+                            static_cast<unsigned>(self->perf_frames),
+                            static_cast<unsigned>(self->perf_flushes),
+                            static_cast<unsigned>(self->perf_pixels / self->perf_frames),
+                            static_cast<unsigned>(avg_frame_ms),
+                            static_cast<unsigned>(max_frame_ms),
+                            static_cast<unsigned>(avg_flush_us),
+                            static_cast<unsigned>(avg_touch_us),
+                            static_cast<unsigned>(
+                                heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+                    }
+                    self->perf_window_start_us = now_us;
+                    self->perf_frames = 0;
+                    self->perf_flushes = 0;
+                    self->perf_pixels = 0;
+                    self->perf_flush_cb_us = 0;
+                    self->perf_handler_us = 0;
+                    self->perf_handler_max_us = 0;
+                    self->perf_touch_reads = 0;
+                    self->perf_touch_us = 0;
+                }
                 xSemaphoreGiveRecursive(self->mutex);
             }
             delay_ms = std::clamp(delay_ms, LVGL_MIN_DELAY_MS, LVGL_MAX_DELAY_MS);
@@ -580,6 +660,10 @@ Status Display::init(const DisplayConfig &config)
                            impl_->draw_buf_2.get(),
                            buf_bytes,
                            LV_DISPLAY_RENDER_MODE_PARTIAL);
+    if (lv_timer_t *refr_timer = lv_display_get_refr_timer(impl_->lv_disp);
+        refr_timer != nullptr) {
+        lv_timer_set_period(refr_timer, LVGL_REFR_PERIOD_MS);
+    }
 
     if (impl_->touch_i2c.is_initialized()) {
         impl_->lv_touch = lv_indev_create();
@@ -588,19 +672,22 @@ Status Display::init(const DisplayConfig &config)
             lv_indev_set_display(impl_->lv_touch, impl_->lv_disp);
             lv_indev_set_user_data(impl_->lv_touch, impl_.get());
             lv_indev_set_read_cb(impl_->lv_touch, &Impl::lvgl_touch_read_cb);
+            if (lv_timer_t *indev_timer = lv_indev_get_read_timer(impl_->lv_touch);
+                indev_timer != nullptr) {
+                lv_timer_set_period(indev_timer, LVGL_INDEV_PERIOD_MS);
+            }
         }
     }
 
     impl_->stop_requested.store(false, std::memory_order_release);
-    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
+    const BaseType_t created = xTaskCreatePinnedToCore(
         &Impl::lvgl_task,
         "lvgl_task",
         config.task_stack_bytes,
         impl_.get(),
         config.task_priority,
         &impl_->task_handle,
-        config.task_core,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        config.task_core);
     if (created != pdPASS) {
         HAL::log_printf(HAL::LogLevel::Error, TAG, "Failed to create LVGL task");
         deinit();
