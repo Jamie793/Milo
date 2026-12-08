@@ -95,7 +95,7 @@ esp_err_t connect_sta(const StaConfig &config)
         return ESP_ERR_NO_MEM;
     }
 
-    if (const auto err = esp_netif_init(); err != ESP_OK) {
+    if (const auto err = esp_netif_init(); err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(err));
         disconnect();
         return err;
@@ -108,18 +108,26 @@ esp_err_t connect_sta(const StaConfig &config)
         return err;
     }
 
-    g_state.sta_netif = esp_netif_create_default_wifi_sta();
+    g_state.sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!g_state.sta_netif) {
+        g_state.sta_netif = esp_netif_create_default_wifi_sta();
+    }
     if (!g_state.sta_netif) {
         ESP_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
         disconnect();
         return ESP_ERR_NO_MEM;
     }
 
-    const wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    if (const auto err = esp_wifi_init(&init_cfg); err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(err));
-        disconnect();
-        return err;
+    wifi_mode_t existing_mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&existing_mode) == ESP_ERR_WIFI_NOT_INIT) {
+        const wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+        if (const auto err = esp_wifi_init(&init_cfg); err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(err));
+            disconnect();
+            return err;
+        }
+    } else {
+        (void)esp_wifi_stop();
     }
     g_state.wifi_inited = true;
 
