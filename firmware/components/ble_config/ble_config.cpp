@@ -119,6 +119,8 @@ private:
 
 struct RuntimeState {
     bool started = false;
+    std::atomic<bool> stop_requested{false};
+    TaskHandle_t worker_task = nullptr;
     uint8_t own_addr_type = 0;
     uint16_t resp_val_handle = 0;
     std::atomic<uint16_t> conn_handle{INVALID_CONN_HANDLE};
@@ -504,10 +506,13 @@ void process_command_json(std::string_view raw_json)
 
 void cmd_worker_task([[maybe_unused]] void *arg)
 {
-    while (true) {
+    while (!s_state.stop_requested.load(std::memory_order_acquire)) {
         (void)xSemaphoreTake(s_state.queue_sem, pdMS_TO_TICKS(1000));
+        if (s_state.stop_requested.load(std::memory_order_acquire)) {
+            break;
+        }
 
-        while (true) {
+        while (!s_state.stop_requested.load(std::memory_order_acquire)) {
             std::string next_cmd;
             {
                 const MutexLock lock(s_state.queue_mtx);
@@ -520,6 +525,10 @@ void cmd_worker_task([[maybe_unused]] void *arg)
             process_command_json(next_cmd);
         }
 
+        if (s_state.stop_requested.load(std::memory_order_acquire)) {
+            break;
+        }
+
         if (s_state.idle_timeout_sec > 0 && s_state.conn_handle.load() == INVALID_CONN_HANDLE) {
             const int64_t elapsed_sec =
                 (esp_timer_get_time() - s_state.last_activity_us.load()) / 1000000;
@@ -530,6 +539,8 @@ void cmd_worker_task([[maybe_unused]] void *arg)
             }
         }
     }
+    s_state.worker_task = nullptr;
+    vTaskDelete(nullptr);
 }
 
 void start_advertising();
@@ -808,8 +819,9 @@ esp_err_t start(const Options &options)
         ESP_LOGW(TAG, "ble_svc_gap_device_name_set failed (rc=%d)", rc);
     }
 
+    s_state.stop_requested.store(false, std::memory_order_release);
     if (xTaskCreate(cmd_worker_task, "ble_cfg_worker", WORKER_STACK_BYTES, nullptr,
-                    WORKER_PRIORITY, nullptr) != pdPASS) {
+                    WORKER_PRIORITY, &s_state.worker_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -818,6 +830,48 @@ esp_err_t start(const Options &options)
     ESP_LOGI(TAG, "BLE GATT config mode active (idle_timeout=%lus)",
              static_cast<unsigned long>(s_state.idle_timeout_sec));
     return ESP_OK;
+}
+
+void stop() noexcept
+{
+    if (!s_state.started) {
+        return;
+    }
+    ESP_LOGI(TAG, "Stopping BLE GATT config service...");
+    s_state.stop_requested.store(true, std::memory_order_release);
+    if (s_state.queue_sem != nullptr) {
+        xSemaphoreGive(s_state.queue_sem);
+    }
+
+    (void)ble_gap_adv_stop();
+    if (const int rc = nimble_port_stop(); rc != 0) {
+        ESP_LOGW(TAG, "nimble_port_stop returned %d", rc);
+    }
+    if (const esp_err_t err = nimble_port_deinit(); err != ESP_OK) {
+        ESP_LOGW(TAG, "nimble_port_deinit returned %s", esp_err_to_name(err));
+    }
+
+    for (int i = 0; i < 50 && s_state.worker_task != nullptr; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    if (s_state.queue_sem != nullptr) {
+        vSemaphoreDelete(s_state.queue_sem);
+        s_state.queue_sem = nullptr;
+    }
+    if (s_state.queue_mtx != nullptr) {
+        vSemaphoreDelete(s_state.queue_mtx);
+        s_state.queue_mtx = nullptr;
+    }
+    s_state.cmd_queue.clear();
+    s_state.conn_handle.store(INVALID_CONN_HANDLE);
+    s_state.notify_enabled.store(false);
+    s_state.started = false;
+}
+
+bool is_running() noexcept
+{
+    return s_state.started;
 }
 
 void release_bt_memory() noexcept

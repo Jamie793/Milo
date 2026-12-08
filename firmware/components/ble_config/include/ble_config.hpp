@@ -25,6 +25,16 @@ struct Options {
 [[nodiscard]] esp_err_t start(const Options &options = {});
 
 /**
+ * @brief Stop NimBLE GATT provisioning service if running.
+ */
+void stop() noexcept;
+
+/**
+ * @brief Return true if BLE provisioning service is currently running.
+ */
+[[nodiscard]] bool is_running() noexcept;
+
+/**
  * @brief Release BLE controller memory in normal voice assistant mode.
  */
 void release_bt_memory() noexcept;
